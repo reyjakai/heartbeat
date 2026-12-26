@@ -53,6 +53,7 @@ pub enum Msg {
 
 pub struct AppState {
     pub config: ytm_core.AppConfig
+    pub config_dirty: bool
     pub session: Option<ytm_core.AuthSession>
     pub account_info: Option<ytm_core.AccountInfo>
     pub show_auth_modal: bool
@@ -80,8 +81,10 @@ pub struct AppState {
     pub queue_index: Option<u64>
     pub next_shuffle_index: Option<u64>
     pub play_seq: u64
+    pub resolving_track: bool
     pub active_audio_gen: u64
     pub last_finished_gen: u64
+    pub last_audio_meta_gen: u64
     pub is_playing: bool
     pub is_buffering: bool
     pub stopped_needs_reload: bool
@@ -91,6 +94,8 @@ pub struct AppState {
     pub codec_label: str
     pub last_audio_error: str
     pub prefetched_video_id: Option<str>
+    pub audio_u64_buf: Vec<u64>
+    pub audio_f32_buf: Vec<f32>
 
     pub lyrics_video_id: str
     pub lyrics_browse_id: Option<str>
@@ -108,9 +113,14 @@ pub struct AppState {
     pub viewport_w: f32
     pub viewport_h: f32
 
+    pub sidebar_rev: u64
+    pub main_rev: u64
+    pub drawer_rev: u64
+
     pub last_smtc_playing: Option<bool>
     pub last_ui_pos_secs: f64
     pub last_window_visible: bool
+    pub os_attached: bool
     pub tick_count: u64
     pub rng_state: u64
     pub page_art_gen: u64
@@ -126,6 +136,7 @@ pub fn AppState.new(
     let rng: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
     AppState {
         config: cfg,
+        config_dirty: false,
         session: move session,
         account_info: .None,
         show_auth_modal: false,
@@ -153,8 +164,10 @@ pub fn AppState.new(
         queue_index: .None,
         next_shuffle_index: .None,
         play_seq: 0u64,
+        resolving_track: false,
         active_audio_gen: 0u64,
         last_finished_gen: 0u64,
+        last_audio_meta_gen: 0u64,
         is_playing: false,
         is_buffering: false,
         stopped_needs_reload: false,
@@ -164,6 +177,8 @@ pub fn AppState.new(
         codec_label: "",
         last_audio_error: "",
         prefetched_video_id: .None,
+        audio_u64_buf: Vec.filled(6u64, 0u64),
+        audio_f32_buf: Vec.filled(1u64, 0.0f32),
 
         lyrics_video_id: "",
         lyrics_browse_id: .None,
@@ -181,15 +196,26 @@ pub fn AppState.new(
         viewport_w: 1280.0,
         viewport_h: 820.0,
 
+        sidebar_rev: 1u64,
+        main_rev: 1u64,
+        drawer_rev: 1u64,
+
         last_smtc_playing: .None,
         last_ui_pos_secs: -1.0,
         last_window_visible: true,
+        os_attached: false,
         tick_count: 0u64,
         rng_state: rng,
         page_art_gen: 1u64,
         art: ArtCache.new(),
         quit_requested: false,
     }
+}
+
+pub fn AppState.bump_art_revs(mut s: AppState) {
+    s.sidebar_rev += 1u64
+    s.main_rev += 1u64
+    s.drawer_rev += 1u64
 }
 
 pub fn AppState.is_authenticated(s: AppState) -> bool {
@@ -207,6 +233,14 @@ pub fn AppState.current_track(s: AppState) -> Option<ytm_core.Track> {
         }
     }
     .None
+}
+
+pub fn AppState.has_current_track(s: AppState) -> bool {
+    if s.queue_index is .Some(idx) {
+        idx < s.queue.len()
+    } else {
+        false
+    }
 }
 
 pub fn AppState.current_duration_secs(s: AppState) -> f64 {
@@ -229,6 +263,11 @@ priv fn next_rand_u64(mut s: AppState) -> u64 {
     x = x ^ (x << 17u64)
     s.rng_state = if x == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { x }
     s.rng_state
+}
+
+priv fn save_config_now(mut s: AppState) needs { ytm_native.YtmSys, std.sys.Fs } {
+    ytm_client.save_config(s.config)
+    s.config_dirty = false
 }
 
 priv fn bump_page_art_gen(mut s: AppState, art_gen: std.sync.Shared<std.sync.Atomic<u64>>) {
@@ -281,8 +320,8 @@ priv fn prefetch_shelves_art(mut s: AppState, shelves: Vec<ytm_core.Shelf>, art_
     let count: u64 = 0u64
     for sh in shelves {
         let px: u32 = match sh.layout {
-            .CardGrid => 256u32,
-            .TrackList => 120u32,
+            .CardGrid => 180u32,
+            .TrackList => 96u32,
         }
         for item in sh.items {
             if count >= ART_PREFETCH_PAGE_CAP {
@@ -300,15 +339,15 @@ priv fn prefetch_shelves_art(mut s: AppState, shelves: Vec<ytm_core.Shelf>, art_
 priv fn prefetch_collection_art(mut s: AppState, col: ytm_core.CollectionDetail, art_req: std.sync.Channel<ArtReq>) {
     ensure_avatar_art(mut s, art_req)
     if !col.thumbnail_url.is_empty() {
-        let hero_u: str = ytm_core.upscale_ytm_thumbnail(col.thumbnail_url, 256u32)
-        request_art(mut s, hero_u, 256u32, art_req)
+        let hero_u: str = ytm_core.upscale_ytm_thumbnail(col.thumbnail_url, 180u32)
+        request_art(mut s, hero_u, 180u32, art_req)
     }
     let max_tracks: u64 = std.num.min<u64>(col.tracks.len(), ART_PREFETCH_PAGE_CAP)
     for i in 0u64..max_tracks {
         let t_url: str = col.tracks[i].thumbnail_url
         if !t_url.is_empty() {
-            let u: str = ytm_core.upscale_ytm_thumbnail(t_url, 120u32)
-            request_art(mut s, u, 120u32, art_req)
+            let u: str = ytm_core.upscale_ytm_thumbnail(t_url, 96u32)
+            request_art(mut s, u, 96u32, art_req)
         }
     }
     if !col.extra_shelves.is_empty() {
@@ -322,8 +361,8 @@ priv fn prefetch_queue_art(mut s: AppState, art_req: std.sync.Channel<ArtReq>) {
     }
     let cur: u64 = s.queue_index ?? 0u64
     if cur < s.queue.len() && !s.queue[cur].thumbnail_url.is_empty() {
-        let big: str = s.queue[cur].card_thumbnail()
-        request_sticky_art(mut s, big, 256u32, art_req)
+        let big: str = s.queue[cur].thumb_sized(180u32)
+        request_sticky_art(mut s, big, 180u32, art_req)
     }
     let start: u64 = cur.saturating_sub(5u64)
     let end: u64 = std.num.min<u64>(start + 24u64, s.queue.len())
@@ -355,26 +394,30 @@ priv fn prefetch_active_page_art(mut s: AppState, art_req: std.sync.Channel<ArtR
     }
 }
 
-/// Starts initial background data bootstrap (Home feed, optional Account info, QuickJS cipher warm-up).
+/// Starts initial background data bootstrap (Home feed, optional Account info,
+/// and async stale auth directory cleanup; QuickJS cipher stays lazy until first play).
 pub fn AppState.bootstrap(
     mut s: AppState,
     api_req: std.sync.Channel<WorkReq>,
 ) {
     s.loading_page = true
+    s.main_rev += 1u64
     let _ = api_req.send(.LoadHome)
     if s.is_authenticated() {
         let _ = api_req.send(.FetchAccountInfo)
     }
-    let _ = api_req.send(.WarmCipher)
+    let _ = api_req.send(.CleanupStaleAuth)
 }
 
 priv fn start_load_home(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
     s.loading_page = true
+    s.main_rev += 1u64
     let _ = api_req.send(.LoadHome)
 }
 
 priv fn start_load_explore(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
     s.loading_page = true
+    s.main_rev += 1u64
     let _ = api_req.send(.LoadExplore)
 }
 
@@ -382,9 +425,11 @@ priv fn start_load_library(mut s: AppState, api_req: std.sync.Channel<WorkReq>) 
     if !s.is_authenticated() {
         s.loading_page = false
         s.library_shelves.clear()
+        s.main_rev += 1u64
         return
     }
     s.loading_page = true
+    s.main_rev += 1u64
     let _ = api_req.send(.LoadLibrary)
 }
 
@@ -392,9 +437,11 @@ priv fn start_load_liked(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
     if !s.is_authenticated() {
         s.loading_page = false
         s.liked_detail = .None
+        s.main_rev += 1u64
         return
     }
     s.loading_page = true
+    s.main_rev += 1u64
     let _ = api_req.send(.LoadLikedSongs)
 }
 
@@ -410,6 +457,8 @@ priv fn open_collection_page(
     s.active_collection_id = browse_id.clone()
     s.collection_detail = .None
     s.loading_page = true
+    s.sidebar_rev += 1u64
+    s.main_rev += 1u64
     let _ = api_req.send(.LoadCollection { browse_id: browse_id.clone() })
 }
 
@@ -426,12 +475,14 @@ priv fn run_search_query(
     bump_page_art_gen(mut s, art_gen)
     if s.page != .Search {
         s.nav_history.push((s.page, s.active_collection_id.clone()))
+        s.sidebar_rev += 1u64
     }
     s.page = .Search
     s.search_query = trimmed.clone()
     s.search_seq += 1u64
     let seq: u64 = s.search_seq
     s.loading_page = true
+    s.main_rev += 1u64
     let _ = api_req.send(.Search {
         search_seq: seq,
         query: move trimmed,
@@ -458,6 +509,7 @@ priv fn refresh_current_page(
         .Collection => {
             if !s.active_collection_id.is_empty() {
                 s.loading_page = true
+                s.main_rev += 1u64
                 let bid: str = s.active_collection_id.clone()
                 let _ = api_req.send(.LoadCollection { browse_id: move bid })
             }
@@ -469,6 +521,7 @@ priv fn play_queue_at(
     mut s: AppState,
     index: u64,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
 ) needs { ytm_native.YtmSys } {
     if index >= s.queue.len() {
@@ -480,6 +533,7 @@ priv fn play_queue_at(
     s.stopped_needs_reload = false
     s.play_seq += 1u64
     let seq: u64 = s.play_seq
+    s.resolving_track = true
     s.prefetched_video_id = .None
     s.lyrics = .None
     s.lyrics_video_id = track.video_id.clone()
@@ -490,6 +544,8 @@ priv fn play_queue_at(
     s.position_secs = 0.0
     s.duration_secs = if track.duration_secs is .Some(d) { d.to_f64() } else { 0.0 }
     s.seeking = false
+    s.main_rev += 1u64
+    s.drawer_rev += 1u64
 
     let album_name: str = track.album ?? ""
     let cover_url: str = safe_smtc_cover_url(track.high_res_thumbnail())
@@ -500,7 +556,7 @@ priv fn play_queue_at(
 
     let vid: str = track.video_id.clone()
     let pid: Option<str> = track.playlist_id.clone()
-    let _ = api_req.send(.ResolveAndPlay { play_seq: seq, track: move track })
+    let _ = play_req.send(.ResolveAndPlay { play_seq: seq, track: move track })
     let _ = api_req.send(.FetchUpNext { video_id: move vid, playlist_id: move pid })
 }
 
@@ -509,6 +565,7 @@ priv fn play_track_list(
     move tracks: Vec<ytm_core.Track>,
     start_idx: u64,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
 ) needs { ytm_native.YtmSys } {
     if tracks.is_empty() {
@@ -517,7 +574,7 @@ priv fn play_track_list(
     let last: u64 = tracks.len() - 1u64
     let idx: u64 = if start_idx > last { last } else { start_idx }
     s.queue = move tracks
-    play_queue_at(mut s, idx, api_req, art_req)
+    play_queue_at(mut s, idx, api_req, play_req, art_req)
 }
 
 priv fn resolve_next_index(mut s: AppState) -> Option<u64> {
@@ -554,6 +611,7 @@ priv fn resolve_next_index(mut s: AppState) -> Option<u64> {
 priv fn play_next_track(
     mut s: AppState,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
 ) -> bool needs { ytm_native.YtmSys } {
     let n: u64 = s.queue.len()
@@ -568,15 +626,15 @@ priv fn play_next_track(
             let r: u64 = next_rand_u64(mut s) % n
             if r == cur { (cur + 1u64) % n } else { r }
         }
-        play_queue_at(mut s, nxt, api_req, art_req)
+        play_queue_at(mut s, nxt, api_req, play_req, art_req)
         return true
     }
     if s.queue_index is .Some(cur) {
         if cur + 1u64 < n {
-            play_queue_at(mut s, cur + 1u64, api_req, art_req)
+            play_queue_at(mut s, cur + 1u64, api_req, play_req, art_req)
             return true
         } else if s.config.repeat == .All {
-            play_queue_at(mut s, 0u64, api_req, art_req)
+            play_queue_at(mut s, 0u64, api_req, play_req, art_req)
             return true
         }
     }
@@ -586,6 +644,7 @@ priv fn play_next_track(
 priv fn play_prev_track(
     mut s: AppState,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
 ) needs { ytm_native.YtmSys } {
     if s.position_secs > 3.0 {
@@ -596,9 +655,9 @@ priv fn play_prev_track(
     }
     if s.queue_index is .Some(cur) {
         if cur > 0u64 {
-            play_queue_at(mut s, cur - 1u64, api_req, art_req)
+            play_queue_at(mut s, cur - 1u64, api_req, play_req, art_req)
         } else if s.config.repeat == .All && !s.queue.is_empty() {
-            play_queue_at(mut s, s.queue.len() - 1u64, api_req, art_req)
+            play_queue_at(mut s, s.queue.len() - 1u64, api_req, play_req, art_req)
         } else {
             ytm_native.audio_seek(0.0)
             s.position_secs = 0.0
@@ -610,6 +669,7 @@ priv fn play_prev_track(
 priv fn set_volume_live(mut s: AppState, vol: f32) needs { ytm_native.YtmSys } {
     let clamped: f32 = std.num.clamp<f32>(vol, 0.0f32, 1.0f32)
     s.config.volume = clamped
+    s.config_dirty = true
     if clamped > 0.0f32 && s.config.muted {
         s.config.muted = false
         ytm_native.audio_set_muted(false)
@@ -619,13 +679,14 @@ priv fn set_volume_live(mut s: AppState, vol: f32) needs { ytm_native.YtmSys } {
 
 priv fn set_volume_and_save(mut s: AppState, vol: f32) needs { ytm_native.YtmSys, std.sys.Fs } {
     set_volume_live(mut s, vol)
-    ytm_client.save_config(s.config)
+    save_config_now(mut s)
 }
 
 priv fn toggle_mute_and_save(mut s: AppState) needs { ytm_native.YtmSys, std.sys.Fs } {
     s.config.muted = !s.config.muted
+    s.config_dirty = true
     ytm_native.audio_set_muted(s.config.muted)
-    ytm_client.save_config(s.config)
+    save_config_now(mut s)
 }
 
 priv fn toggle_like_status(
@@ -655,6 +716,7 @@ priv fn activate_shelf_item(
     shelf_idx: u64,
     item_idx: u64,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
     art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { ytm_native.YtmSys } {
@@ -680,10 +742,10 @@ priv fn activate_shelf_item(
                     }
                 }
                 if sibs.len() > 1u64 {
-                    play_track_list(mut s, move sibs, start_pos, api_req, art_req)
+                    play_track_list(mut s, move sibs, start_pos, api_req, play_req, art_req)
                 } else {
                     let single: Vec<ytm_core.Track> = [track.clone()]
-                    play_track_list(mut s, move single, 0u64, api_req, art_req)
+                    play_track_list(mut s, move single, 0u64, api_req, play_req, art_req)
                 }
             }
         }
@@ -707,8 +769,14 @@ priv fn handle_work_resp(
     api_req: std.sync.Channel<WorkReq>,
     art_req: std.sync.Channel<ArtReq>,
     art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { ytm_native.YtmSys } {
+) -> bool needs { ytm_native.YtmSys } {
     match move resp {
+        .AudioInitialized => {
+            // Re-apply current volume/mute in case the user adjusted them before audio_init finished
+            ytm_native.audio_set_volume(s.config.volume)
+            ytm_native.audio_set_muted(s.config.muted)
+            false
+        }
         .HomeLoaded { result } => {
             if s.page == .Home {
                 s.loading_page = false
@@ -723,6 +791,8 @@ priv fn handle_work_resp(
                     s.status_banner = .Some("Home load failed: $e")
                 }
             }
+            s.main_rev += 1u64
+            true
         }
         .ExploreLoaded { result } => {
             if s.page == .Explore {
@@ -738,6 +808,8 @@ priv fn handle_work_resp(
                     s.status_banner = .Some("Explore load failed: $e")
                 }
             }
+            s.main_rev += 1u64
+            true
         }
         .LibraryLoaded { result } => {
             if s.page == .Library {
@@ -753,6 +825,8 @@ priv fn handle_work_resp(
                     s.status_banner = .Some("Library load failed: $e")
                 }
             }
+            s.main_rev += 1u64
+            true
         }
         .LikedLoaded { result } => {
             if s.page == .LikedSongs {
@@ -768,10 +842,12 @@ priv fn handle_work_resp(
                     s.status_banner = .Some("Liked Songs load failed: $e")
                 }
             }
+            s.main_rev += 1u64
+            true
         }
         .CollectionLoaded { browse_id, result } => {
             if s.active_collection_id != browse_id {
-                return
+                return false
             }
             if s.page == .Collection {
                 s.loading_page = false
@@ -786,10 +862,12 @@ priv fn handle_work_resp(
                     s.status_banner = .Some("Collection load failed: $e")
                 }
             }
+            s.main_rev += 1u64
+            true
         }
         .SearchLoaded { search_seq, query, result } => {
             if search_seq != s.search_seq {
-                return
+                return false
             }
             if s.page == .Search && s.search_query == query {
                 s.loading_page = false
@@ -803,12 +881,16 @@ priv fn handle_work_resp(
                         s.status_banner = .Some("Search failed: $e")
                     }
                 }
+                s.main_rev += 1u64
+                return true
             }
+            false
         }
         .StreamResolved { play_seq, track, stream } => {
             if play_seq != s.play_seq {
-                return
+                return false
             }
+            s.resolving_track = false
             s.stopped_needs_reload = false
             let dur_secs: f64 = stream.duration_secs ?? (if track.duration_secs is .Some(d) { d.to_f64() } else { 0.0 })
             if s.queue_index is .Some(idx) && idx < s.queue.len() {
@@ -818,6 +900,7 @@ priv fn handle_work_resp(
                     }
                     if s.queue[idx].duration_text.is_empty() && dur_secs > 0.5 {
                         s.queue[idx].duration_text = ytm_core.format_duration(dur_secs)
+                        s.drawer_rev += 1u64
                     }
                 }
             }
@@ -832,7 +915,10 @@ priv fn handle_work_resp(
             )
             s.active_audio_gen = gen
             s.duration_secs = dur_secs
-            s.status_banner = .None
+            if s.status_banner.is_some() {
+                s.status_banner = .None
+                s.main_rev += 1u64
+            }
             let album_name: str = track.album ?? ""
             let cover_url: str = safe_smtc_cover_url(track.high_res_thumbnail())
             ytm_native.os_smtc_update_metadata(
@@ -845,22 +931,26 @@ priv fn handle_work_resp(
             ytm_native.os_smtc_update_playback(true, 0.0, dur_secs)
             s.last_smtc_playing = .Some(true)
             ytm_native.os_tray_set_tooltip("${track.title} — ${track.artist} | Heartbeat")
+            true
         }
         .StreamError { play_seq, error } => {
             if play_seq != s.play_seq {
-                return
+                return false
             }
+            s.resolving_track = false
             s.is_buffering = false
             s.status_banner = .Some("Playback failed: $error")
+            s.main_rev += 1u64
+            true
         }
         .UpNextLoaded { video_id, result } => {
-            let is_active: bool = if s.current_track() is .Some(cur) {
-                cur.video_id == video_id
+            let is_active: bool = if s.queue_index is .Some(ci) && ci < s.queue.len() {
+                s.queue[ci].video_id == video_id
             } else {
                 false
             }
             if !is_active || s.lyrics_video_id != video_id {
-                return
+                return false
             }
             match move result {
                 .Ok(data) => {
@@ -905,20 +995,26 @@ priv fn handle_work_resp(
                     s.lyrics_loading = false
                 }
             }
+            s.drawer_rev += 1u64
+            true
         }
         .LyricsLoaded { video_id, result } => {
-            if s.current_track() is .Some(cur) && cur.video_id == video_id {
+            if s.queue_index is .Some(ci) && ci < s.queue.len() && s.queue[ci].video_id == video_id {
                 s.lyrics_loading = false
                 s.lyrics = match move result {
                     .Ok(opt) => move opt,
                     .Err(_) => .None,
                 }
+                s.drawer_rev += 1u64
+                return true
             }
+            false
         }
         .LikeUpdated { video_id, status, result } => {
             match move result {
                 .Err(e) => {
                     s.status_banner = .Some(move e)
+                    s.main_rev += 1u64
                 }
                 .Ok(()) => {
                     for i in 0u64..s.queue.len() {
@@ -928,6 +1024,7 @@ priv fn handle_work_resp(
                     }
                 }
             }
+            true
         }
         .AccountLoaded { info } => {
             if info is .Some(acc) {
@@ -942,6 +1039,8 @@ priv fn handle_work_resp(
                 s.art.set_pinned_url(.None)
                 s.account_info = .None
             }
+            s.sidebar_rev += 1u64
+            true
         }
         .AuthSucceeded { session } => {
             s.auth_busy = false
@@ -950,21 +1049,28 @@ priv fn handle_work_resp(
             s.auth_error = .None
             s.cookie_input_text = ""
             s.status_banner = .Some("Signed in to YouTube Music.")
+            s.sidebar_rev += 1u64
+            s.main_rev += 1u64
             let _ = api_req.send(.FetchAccountInfo)
             refresh_current_page(mut s, api_req, art_gen)
+            true
         }
         .AuthFailed { error } => {
             s.auth_busy = false
             s.auth_error = .Some(move error)
+            true
         }
         .ArtDecoded { art } => {
             s.art.enqueue_decoded(move art)
+            true
         }
         .ArtFailed { url } => {
             s.art.mark_failed(url)
+            false
         }
         .ArtSkipped { url, gen } => {
             s.art.clear_pending(url, gen)
+            false
         }
     }
 }
@@ -972,50 +1078,57 @@ priv fn handle_work_resp(
 priv fn handle_os_command(
     mut s: AppState,
     cmd: ytm_native.OsCommand,
-    mut cmds: ui.Cmds<Msg>,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
 ) needs { ytm_native.YtmSys, std.sys.Fs } {
     match cmd {
         .Play => {
             if s.stopped_needs_reload {
                 if s.queue_index is .Some(idx) && idx < s.queue.len() {
-                    play_queue_at(mut s, idx, api_req, art_req)
+                    play_queue_at(mut s, idx, api_req, play_req, art_req)
                 } else if !s.queue.is_empty() {
-                    play_queue_at(mut s, 0u64, api_req, art_req)
+                    play_queue_at(mut s, 0u64, api_req, play_req, art_req)
                 }
             } else {
                 ytm_native.audio_play()
+                s.is_playing = true
             }
         }
         .Pause => {
             ytm_native.audio_pause()
+            s.is_playing = false
+            s.peak_level = 0.0f32
         }
         .TogglePlayPause => {
             if s.stopped_needs_reload {
                 if s.queue_index is .Some(idx) && idx < s.queue.len() {
-                    play_queue_at(mut s, idx, api_req, art_req)
+                    play_queue_at(mut s, idx, api_req, play_req, art_req)
                 } else if !s.queue.is_empty() {
-                    play_queue_at(mut s, 0u64, api_req, art_req)
+                    play_queue_at(mut s, 0u64, api_req, play_req, art_req)
                 }
-            } else if s.current_track().is_some() {
+            } else if s.has_current_track() {
                 if s.is_playing {
                     ytm_native.audio_pause()
+                    s.is_playing = false
+                    s.peak_level = 0.0f32
                 } else {
                     ytm_native.audio_play()
+                    s.is_playing = true
                 }
             } else if !s.queue.is_empty() {
-                play_queue_at(mut s, 0u64, api_req, art_req)
+                play_queue_at(mut s, 0u64, api_req, play_req, art_req)
             }
         }
         .Next => {
-            let _ = play_next_track(mut s, api_req, art_req)
+            let _ = play_next_track(mut s, api_req, play_req, art_req)
         }
         .Previous => {
-            play_prev_track(mut s, api_req, art_req)
+            play_prev_track(mut s, api_req, play_req, art_req)
         }
         .Stop => {
             ytm_native.audio_stop()
+            s.resolving_track = false
             s.is_playing = false
             s.is_buffering = false
             s.stopped_needs_reload = true
@@ -1052,38 +1165,53 @@ priv fn handle_os_command(
         }
         .ShowWindow => {
             ytm_native.os_show_window()
+            s.last_window_visible = true
         }
         .ToggleWindowVisibility => {
             if ytm_native.os_is_window_visible() {
                 ytm_native.os_hide_window()
+                s.last_window_visible = false
             } else {
                 ytm_native.os_show_window()
+                s.last_window_visible = true
             }
         }
         .Quit => {
             s.quit_requested = true
             ytm_native.os_allow_quit(true)
-            ytm_client.save_config(s.config)
+            if s.config_dirty {
+                save_config_now(mut s)
+            }
             ytm_native.audio_stop()
-            cmds.quit()
         }
     }
 }
 
-priv fn on_tick(
+/// Drains all background worker responses, OS commands, mouse-wheel events, and
+/// zero-alloc native audio telemetry. Returns `true` when visible UI state changed
+/// and the caller should invalidate/redraw the window.
+pub fn AppState.poll_background(
     mut s: AppState,
-    mut cmds: ui.Cmds<Msg>,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
     resp_ch: std.sync.Channel<WorkResp>,
     art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { ytm_native.YtmSys, std.sys.Fs } {
-    s.tick_count += 1u64
+    from_tick: bool,
+) -> bool needs { ytm_native.YtmSys, std.sys.Fs } {
+    if from_tick {
+        s.tick_count += 1u64
+    }
+    let ui_dirty: bool = false
 
-    // 1. Drain all background worker responses (API + decoded artwork)
+    // 1. Drain all background worker responses (Play + Browse + Parallel Art + Auth)
     loop {
         match resp_ch.try_recv() {
-            .Ok(resp) => handle_work_resp(mut s, move resp, api_req, art_req, art_gen),
+            .Ok(resp) => {
+                if handle_work_resp(mut s, move resp, api_req, art_req, art_gen) {
+                    ui_dirty = true
+                }
+            }
             .Err(_) => break,
         }
     }
@@ -1091,7 +1219,11 @@ priv fn on_tick(
     // 2. Drain Windows OS events (SMTC, System Tray, Global Hotkeys)
     loop {
         if ytm_native.os_poll_command() is .Some(cmd) {
-            handle_os_command(mut s, cmd, mut cmds, api_req, art_req)
+            handle_os_command(mut s, cmd, api_req, play_req, art_req)
+            ui_dirty = true
+            if s.quit_requested {
+                return false
+            }
         } else {
             break
         }
@@ -1107,6 +1239,7 @@ priv fn on_tick(
                     let raw_step: f32 = (ev.delta.to_f32() / 120.0) * 0.04f32
                     let step: f32 = std.num.clamp<f32>(raw_step, -0.25f32, 0.25f32)
                     set_volume_and_save(mut s, s.config.volume + step)
+                    ui_dirty = true
                 }
             }
         } else {
@@ -1114,45 +1247,74 @@ priv fn on_tick(
         }
     }
 
-    // 4. Poll lock-free native audio telemetry (skip string allocations when paused/stopped idle)
-    s.last_window_visible = ytm_native.os_is_window_visible()
+    // 4. Track window visibility (restoring from tray forces a fresh paint + art upload flush)
+    let was_visible: bool = s.last_window_visible
+    let visible_now: bool = if s.os_attached { ytm_native.os_is_window_visible() } else { true }
+    s.last_window_visible = visible_now
+    if visible_now && (!was_visible || s.art.has_pending_uploads()) {
+        ui_dirty = true
+    }
+
+    // 5. Zero-alloc atomic native audio telemetry (only query strings when meta_gen changes)
+    let prev_playing: bool = s.is_playing
     let prev_buffering: bool = s.is_buffering
-    let playing_now: bool = ytm_native.YtmSys.audio_is_playing() != 0
-    let buffering_now: bool = ytm_native.YtmSys.audio_is_buffering() != 0
-    let finished_gen_now: u64 = ytm_native.YtmSys.audio_finished_generation()
-    let need_full_snap: bool = playing_now
-        || buffering_now
-        || playing_now != s.is_playing
-        || buffering_now != s.is_buffering
-        || finished_gen_now != s.last_finished_gen
-        || (s.active_audio_gen > 0u64 && s.codec_label.is_empty())
+    ytm_native.audio_fast_state(
+        mut s.audio_u64_buf.items.slice_mut(0u64, 6u64),
+        mut s.audio_f32_buf.items.slice_mut(0u64, 1u64),
+    )
+    let flags: u64 = s.audio_u64_buf[0u64]
+    let playing_now: bool = (flags & 1u64) != 0u64
+    let native_buffering: bool = (flags & 2u64) != 0u64
+    let buffering_now: bool = native_buffering || s.resolving_track
+    let pos_ms: u64 = s.audio_u64_buf[1u64]
+    let dur_ms: u64 = s.audio_u64_buf[2u64]
+    let finished_gen_now: u64 = s.audio_u64_buf[4u64]
+    let meta_gen_now: u64 = s.audio_u64_buf[5u64]
+    let peak_now: f32 = if playing_now {
+        std.num.clamp<f32>(s.audio_f32_buf[0u64], 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+
+    if meta_gen_now != s.last_audio_meta_gen {
+        s.last_audio_meta_gen = meta_gen_now
+        let codec: str = ytm_native.audio_codec_label()
+        if codec != s.codec_label {
+            s.codec_label = move codec
+            ui_dirty = true
+        }
+        let err: str = ytm_native.audio_last_error()
+        if !err.is_empty() && err != s.last_audio_error {
+            s.last_audio_error = err.clone()
+            s.status_banner = .Some(move err)
+            s.main_rev += 1u64
+            ui_dirty = true
+        }
+    }
+
+    if playing_now != prev_playing || buffering_now != prev_buffering {
+        ui_dirty = true
+    }
+
+    s.is_playing = playing_now
+    s.is_buffering = buffering_now
 
     let pos_secs: f64 = s.position_secs
-    if need_full_snap {
-        let snap: ytm_native.AudioSnapshot = ytm_native.audio_snapshot()
-        pos_secs = snap.position_ms.to_f64() / 1000.0
-        let dur_secs: f64 = snap.duration_ms.to_f64() / 1000.0
-
-        if !snap.last_error.is_empty() && snap.last_error != s.last_audio_error {
-            s.last_audio_error = snap.last_error.clone()
-            s.status_banner = .Some(snap.last_error.clone())
-        }
-
-        s.is_playing = snap.playing
-        s.is_buffering = snap.buffering
+    if playing_now || native_buffering || playing_now != prev_playing || native_buffering != prev_buffering {
+        pos_secs = pos_ms.to_f64() / 1000.0
+        let dur_secs: f64 = dur_ms.to_f64() / 1000.0
         s.position_secs = pos_secs
         if dur_secs > 0.1 {
             s.duration_secs = dur_secs
         }
-        s.peak_level = std.num.clamp<f32>(snap.peak, 0.0f32, 1.0f32)
-        s.codec_label = move snap.codec_label
-        finished_gen_now = snap.finished_generation
-    } else {
+        s.peak_level = peak_now
+    } else if s.peak_level != 0.0f32 {
         s.peak_level = 0.0f32
+        ui_dirty = true
     }
 
     let eff_dur: f64 = s.current_duration_secs()
-    if s.last_window_visible && s.is_playing && !s.seeking {
+    if visible_now && s.is_playing && !s.seeking {
         let diff: f64 = pos_secs - s.last_ui_pos_secs
         let abs_diff: f64 = if diff < 0.0 { -diff } else { diff }
         if abs_diff >= 0.25 {
@@ -1160,32 +1322,34 @@ priv fn on_tick(
         }
     }
 
-    // 5. Prefetch next track stream URL at 75% progress for zero-latency transitions (including Shuffle)
+    // 6. Prefetch next track stream URL at 75% progress for zero-latency transitions (including Shuffle)
     if s.is_playing && eff_dur > 10.0 && (pos_secs / eff_dur) >= 0.75 {
         if resolve_next_index(mut s) is .Some(next_idx) && next_idx < s.queue.len() {
             let next_vid: str = s.queue[next_idx].video_id.clone()
             let already: bool = if s.prefetched_video_id is .Some(p) { p == next_vid } else { false }
             if !already {
                 s.prefetched_video_id = .Some(next_vid.clone())
-                let _ = api_req.send(.PrefetchNext { video_id: move next_vid })
+                let _ = play_req.send(.PrefetchNext { video_id: move next_vid })
             }
         }
     }
 
-    // 6. Auto-advance when current track finishes
+    // 7. Auto-advance when current track finishes (works cleanly even when hidden in tray)
     if finished_gen_now > 0u64
         && finished_gen_now == s.active_audio_gen
         && finished_gen_now != s.last_finished_gen
     {
         s.last_finished_gen = finished_gen_now
+        ui_dirty = true
         if s.config.repeat == .One {
             if s.queue_index is .Some(cur) {
-                play_queue_at(mut s, cur, api_req, art_req)
+                play_queue_at(mut s, cur, api_req, play_req, art_req)
             }
-        } else if !play_next_track(mut s, api_req, art_req) {
+        } else if !play_next_track(mut s, api_req, play_req, art_req) {
             // Natural EOF at end of queue (Repeat.Off): sync playing state & SMTC cleanly
             s.is_playing = false
             s.is_buffering = false
+            s.resolving_track = false
             s.stopped_needs_reload = true
             s.peak_level = 0.0f32
             s.last_smtc_playing = .Some(false)
@@ -1193,8 +1357,8 @@ priv fn on_tick(
         }
     }
 
-    // 7. Sync Windows SMTC on play/pause transitions or when buffering completes
-    if s.current_track().is_some() {
+    // 8. Sync Windows SMTC on play/pause transitions or when buffering completes
+    if s.has_current_track() {
         let changed_smtc: bool = match s.last_smtc_playing {
             .Some(prev) => prev != s.is_playing,
             .None => true,
@@ -1205,6 +1369,8 @@ priv fn on_tick(
             ytm_native.os_smtc_update_playback(s.is_playing, pos_secs, eff_dur)
         }
     }
+
+    ui_dirty
 }
 
 /// Primary state transition handler for all UI and timer messages.
@@ -1213,6 +1379,7 @@ pub fn AppState.handle(
     move msg: Msg,
     mut cmds: ui.Cmds<Msg>,
     api_req: std.sync.Channel<WorkReq>,
+    play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
     auth_req: std.sync.Channel<AuthReq>,
     resp_ch: std.sync.Channel<WorkResp>,
@@ -1220,7 +1387,10 @@ pub fn AppState.handle(
 ) needs { ytm_native.YtmSys, std.sys.Fs } {
     match move msg {
         .Tick => {
-            on_tick(mut s, mut cmds, api_req, art_req, resp_ch, art_gen)
+            let _ = s.poll_background(api_req, play_req, art_req, resp_ch, art_gen, true)
+            if s.quit_requested {
+                cmds.quit()
+            }
         }
         .SelectPage { page } => {
             if page == .Search {
@@ -1233,6 +1403,8 @@ pub fn AppState.handle(
             s.nav_history.clear()
             s.page = page
             s.loading_page = false
+            s.sidebar_rev += 1u64
+            s.main_rev += 1u64
             match page {
                 .Home => {
                     if s.home_shelves.is_empty() {
@@ -1267,6 +1439,8 @@ pub fn AppState.handle(
                 s.page = prev_page
                 s.active_collection_id = prev_col_id.clone()
                 s.loading_page = false
+                s.sidebar_rev += 1u64
+                s.main_rev += 1u64
                 if prev_page == .Collection && !prev_col_id.is_empty() {
                     let matches: bool = if s.collection_detail is .Some(col) {
                         col.browse_id == prev_col_id
@@ -1294,21 +1468,21 @@ pub fn AppState.handle(
                 .Search => s.search_shelves.clone(),
                 _ => [],
             }
-            activate_shelf_item(mut s, shelves, shelf_idx, item_idx, api_req, art_req, art_gen)
+            activate_shelf_item(mut s, shelves, shelf_idx, item_idx, api_req, play_req, art_req, art_gen)
         }
         .ClickCollectionTrack { track_idx } => {
             if active_collection_for_page(s) is .Some(col) {
-                play_track_list(mut s, move col.tracks, track_idx, api_req, art_req)
+                play_track_list(mut s, move col.tracks, track_idx, api_req, play_req, art_req)
             }
         }
         .ClickCollectionExtraItem { shelf_idx, item_idx } => {
             if active_collection_for_page(s) is .Some(col) {
-                activate_shelf_item(mut s, col.extra_shelves, shelf_idx, item_idx, api_req, art_req, art_gen)
+                activate_shelf_item(mut s, col.extra_shelves, shelf_idx, item_idx, api_req, play_req, art_req, art_gen)
             }
         }
         .PlayAllCollection => {
             if active_collection_for_page(s) is .Some(col) {
-                play_track_list(mut s, move col.tracks, 0u64, api_req, art_req)
+                play_track_list(mut s, move col.tracks, 0u64, api_req, play_req, art_req)
             }
         }
         .ShuffleCollection => {
@@ -1316,13 +1490,13 @@ pub fn AppState.handle(
                 if !col.tracks.is_empty() {
                     s.config.shuffle = true
                     s.next_shuffle_index = .None
-                    ytm_client.save_config(s.config)
+                    save_config_now(mut s)
                     let start: u64 = if col.tracks.len() > 1u64 {
                         next_rand_u64(mut s) % col.tracks.len()
                     } else {
                         0u64
                     }
-                    play_track_list(mut s, move col.tracks, start, api_req, art_req)
+                    play_track_list(mut s, move col.tracks, start, api_req, play_req, art_req)
                 }
             }
         }
@@ -1338,6 +1512,7 @@ pub fn AppState.handle(
         }
         .SelectSearchFilter { filter } => {
             s.search_filter = filter
+            s.main_rev += 1u64
             let typed: str = s.search_input_text.trim()
             let q: str = if !typed.is_empty() {
                 move typed
@@ -1349,30 +1524,33 @@ pub fn AppState.handle(
             }
         }
         .PlayQueueIndex { index } => {
-            play_queue_at(mut s, index, api_req, art_req)
+            play_queue_at(mut s, index, api_req, play_req, art_req)
         }
         .TogglePlayPause => {
             if s.stopped_needs_reload {
                 if s.queue_index is .Some(idx) && idx < s.queue.len() {
-                    play_queue_at(mut s, idx, api_req, art_req)
+                    play_queue_at(mut s, idx, api_req, play_req, art_req)
                 } else if !s.queue.is_empty() {
-                    play_queue_at(mut s, 0u64, api_req, art_req)
+                    play_queue_at(mut s, 0u64, api_req, play_req, art_req)
                 }
-            } else if s.current_track().is_some() {
+            } else if s.has_current_track() {
                 if s.is_playing {
                     ytm_native.audio_pause()
+                    s.is_playing = false
+                    s.peak_level = 0.0f32
                 } else {
                     ytm_native.audio_play()
+                    s.is_playing = true
                 }
             } else if !s.queue.is_empty() {
-                play_queue_at(mut s, 0u64, api_req, art_req)
+                play_queue_at(mut s, 0u64, api_req, play_req, art_req)
             }
         }
         .NextTrack => {
-            let _ = play_next_track(mut s, api_req, art_req)
+            let _ = play_next_track(mut s, api_req, play_req, art_req)
         }
         .PrevTrack => {
-            play_prev_track(mut s, api_req, art_req)
+            play_prev_track(mut s, api_req, play_req, art_req)
         }
         .SeekStart { ratio } => {
             let dur: f64 = s.current_duration_secs()
@@ -1406,7 +1584,7 @@ pub fn AppState.handle(
             s.seeking = false
         }
         .SeekRelative { delta } => {
-            if s.current_track().is_some() {
+            if s.has_current_track() {
                 let dur: f64 = s.current_duration_secs()
                 let next_pos: f64 = s.position_secs + delta
                 let clamped: f64 = if next_pos < 0.0 {
@@ -1439,11 +1617,11 @@ pub fn AppState.handle(
             s.config.shuffle = !s.config.shuffle
             s.next_shuffle_index = .None
             s.prefetched_video_id = .None
-            ytm_client.save_config(s.config)
+            save_config_now(mut s)
         }
         .CycleRepeat => {
             s.config.repeat = s.config.repeat.cycle()
-            ytm_client.save_config(s.config)
+            save_config_now(mut s)
         }
         .ToggleLike => {
             toggle_like_status(mut s, .Like, api_req)
@@ -1453,12 +1631,17 @@ pub fn AppState.handle(
         }
         .ToggleDrawer => {
             s.show_drawer = !s.show_drawer
+            s.main_rev += 1u64
+            s.drawer_rev += 1u64
             if s.show_drawer {
                 prefetch_queue_art(mut s, art_req)
             }
         }
         .SelectDrawerTab { tab } => {
-            s.drawer_tab = tab
+            if s.drawer_tab != tab {
+                s.drawer_tab = tab
+                s.drawer_rev += 1u64
+            }
         }
         .OpenAuthModal => {
             s.show_auth_modal = true
@@ -1493,11 +1676,14 @@ pub fn AppState.handle(
                 .Ok(sess) => {
                     let _ = ytm_client.save_session(sess)
                     let _ = api_req.send(.SetSession { session: .Some(sess.clone()) })
+                    let _ = play_req.send(.SetSession { session: .Some(sess.clone()) })
                     s.session = .Some(move sess)
                     s.show_auth_modal = false
                     s.auth_error = .None
                     s.cookie_input_text = ""
                     s.status_banner = .Some("Connected via YouTube Music cookies.")
+                    s.sidebar_rev += 1u64
+                    s.main_rev += 1u64
                     let _ = api_req.send(.FetchAccountInfo)
                     refresh_current_page(mut s, api_req, art_gen)
                     cmds.focus(ui.Id.none())
@@ -1510,24 +1696,30 @@ pub fn AppState.handle(
         .SignOut => {
             ytm_client.clear_saved_session()
             let _ = api_req.send(.SetSession { session: .None })
+            let _ = play_req.send(.SetSession { session: .None })
             s.session = .None
             s.account_info = .None
             s.art.set_pinned_url(.None)
             s.library_shelves.clear()
             s.liked_detail = .None
             s.status_banner = .Some("Signed out of YouTube Music.")
+            s.sidebar_rev += 1u64
+            s.main_rev += 1u64
             refresh_current_page(mut s, api_req, art_gen)
         }
         .ToggleMinimizeToTray => {
             s.config.minimize_to_tray = !s.config.minimize_to_tray
+            s.sidebar_rev += 1u64
             ytm_native.os_set_minimize_to_tray(s.config.minimize_to_tray)
-            ytm_client.save_config(s.config)
+            save_config_now(mut s)
         }
         .HideToTray => {
             ytm_native.os_hide_window()
+            s.last_window_visible = false
         }
         .DismissBanner => {
             s.status_banner = .None
+            s.main_rev += 1u64
         }
         .FocusSearch => {
             cmds.focus(search_input_id())
@@ -1538,7 +1730,9 @@ pub fn AppState.handle(
         .QuitApp => {
             s.quit_requested = true
             ytm_native.os_allow_quit(true)
-            ytm_client.save_config(s.config)
+            if s.config_dirty {
+                save_config_now(mut s)
+            }
             ytm_native.audio_stop()
             cmds.quit()
         }

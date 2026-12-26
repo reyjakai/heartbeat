@@ -15,7 +15,9 @@
 #include <avrt.h>
 #include <mmsystem.h>
 
-// Local static GUIDs for WASAPI, KSDATAFORMAT, and MF AAC Decoder MFT
+extern void ytm_os_wake_ui(void);
+
+// Local static GUIDs for WASAPI, KSDATAFORMAT, MF AAC Decoder MFT, and MS Opus Decoder MFT
 static const GUID YTM_CLSID_MMDeviceEnumerator =
     { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
 static const GUID YTM_IID_IMMDeviceEnumerator =
@@ -30,6 +32,10 @@ static const GUID YTM_KSDATAFORMAT_SUBTYPE_PCM =
     { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID YTM_CLSID_CMSAACDecMFT =
     { 0x32D186A7, 0x218F, 0x4C75, { 0x88, 0x76, 0xDD, 0x77, 0x27, 0x3A, 0x89, 0x99 } };
+static const GUID YTM_CLSID_MSOpusDecoder =
+    { 0x63E17C10, 0x2D43, 0x4C42, { 0x8F, 0xE3, 0x8D, 0x8B, 0x63, 0xE4, 0x6A, 0x6A } };
+static const GUID YTM_MFAudioFormat_Opus =
+    { 0x0000704F, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID YTM_IID_IMFTransform =
     { 0xBF94C121, 0x5B05, 0x4E6F, { 0x80, 0x00, 0xBA, 0x59, 0x89, 0x61, 0x41, 0x4D } };
 
@@ -45,11 +51,48 @@ static const GUID YTM_IID_IMFTransform =
 // Constants & Safe Numeric / String Helpers
 // ============================================================================
 
+#define YTM_FIRST_CHUNK_SIZE      (64u * 1024u)                // Fast 64 KiB initial chunk for instant track start
 #define YTM_CHUNK_SIZE            (512u * 1024u)
-#define YTM_MAX_STREAM_BYTES      (512ULL * 1024ULL * 1024ULL) // 512 MiB (1024 chunks max)
+#define YTM_MAX_STREAM_BYTES      (512ULL * 1024ULL * 1024ULL) // 512 MiB cap
 #define YTM_MAX_CHUNK_READ_BYTES  (4u * YTM_CHUNK_SIZE)        // 2 MiB hard cap per chunk fetch
-#define YTM_MAX_CACHED_CHUNKS     (128u)                       // 64 MiB bounded RAM cache
-#define YTM_PREFETCH_AHEAD_CHUNKS (32u)                        // Sliding prefetch window ahead of reader
+#define YTM_MAX_CACHED_CHUNKS     (32u)                        // ~16 MiB bounded RAM cache
+#define YTM_PREFETCH_AHEAD_CHUNKS (6u)                         // ~3 MiB sliding prefetch window ahead of reader
+
+static inline size_t chunk_count_for_total(uint64_t total_len) {
+    if (total_len == 0) return 0;
+    if (total_len <= (uint64_t)YTM_FIRST_CHUNK_SIZE) return 1;
+    uint64_t rem = total_len - (uint64_t)YTM_FIRST_CHUNK_SIZE;
+    return 1u + (size_t)(((rem - 1ULL) / (uint64_t)YTM_CHUNK_SIZE) + 1ULL);
+}
+
+static inline int chunk_byte_range(size_t chunk_idx, uint64_t total_len, uint64_t *out_start, uint64_t *out_end) {
+    uint64_t start = 0;
+    uint64_t size = 0;
+    if (chunk_idx == 0) {
+        start = 0;
+        size = (uint64_t)YTM_FIRST_CHUNK_SIZE;
+    } else {
+        start = (uint64_t)YTM_FIRST_CHUNK_SIZE + (uint64_t)(chunk_idx - 1u) * (uint64_t)YTM_CHUNK_SIZE;
+        size = (uint64_t)YTM_CHUNK_SIZE;
+    }
+    if (start >= total_len) return 0;
+    uint64_t end = start + size - 1ULL;
+    if (end >= total_len) end = total_len - 1ULL;
+    *out_start = start;
+    *out_end = end;
+    return 1;
+}
+
+static inline void chunk_locate_offset(uint64_t pos, size_t *out_idx, size_t *out_off) {
+    if (pos < (uint64_t)YTM_FIRST_CHUNK_SIZE) {
+        *out_idx = 0;
+        *out_off = (size_t)pos;
+    } else {
+        uint64_t rel = pos - (uint64_t)YTM_FIRST_CHUNK_SIZE;
+        *out_idx = 1u + (size_t)(rel / (uint64_t)YTM_CHUNK_SIZE);
+        *out_off = (size_t)(rel % (uint64_t)YTM_CHUNK_SIZE);
+    }
+}
 
 // 524,288 stereo f32 samples = 262,144 frames (~5.46s at 48 kHz), power-of-2
 #define YTM_RING_CAP              (524288u)
@@ -222,6 +265,113 @@ static HINTERNET audio_http_session(void) {
         return NULL;
     }
     return g_audio_http_session;
+}
+
+// ============================================================================
+// Thread-Safe Ref-Counted WinHTTP hConnect Pool for Audio CDN HTTP/2 Reuse
+// ============================================================================
+
+#define YTM_AUDIO_CONN_POOL_SIZE 8
+
+typedef struct AudioConnEntry {
+    wchar_t host[260];
+    INTERNET_PORT port;
+    HINTERNET hConnect;
+    volatile LONG ref_count;
+    uint64_t last_used;
+} AudioConnEntry;
+
+static SRWLOCK g_audio_conn_lock = SRWLOCK_INIT;
+static AudioConnEntry *g_audio_conn_pool[YTM_AUDIO_CONN_POOL_SIZE] = {0};
+static uint64_t g_audio_conn_tick = 0;
+
+static void audio_conn_release(AudioConnEntry *e) {
+    if (!e) return;
+    if (InterlockedDecrement(&e->ref_count) == 0) {
+        if (e->hConnect) {
+            WinHttpCloseHandle(e->hConnect);
+        }
+        free(e);
+    }
+}
+
+static AudioConnEntry *audio_conn_acquire(HINTERNET sess, const wchar_t *whost, INTERNET_PORT port) {
+    if (!sess || !whost) return NULL;
+    size_t hlen = wcslen(whost);
+    if (hlen == 0 || hlen >= 260) {
+        HINTERNET hConn = WinHttpConnect(sess, whost, port, 0);
+        if (!hConn) return NULL;
+        AudioConnEntry *e = (AudioConnEntry *)calloc(1, sizeof(AudioConnEntry));
+        if (!e) {
+            WinHttpCloseHandle(hConn);
+            return NULL;
+        }
+        e->port = port;
+        e->hConnect = hConn;
+        e->ref_count = 1;
+        return e;
+    }
+
+    AcquireSRWLockExclusive(&g_audio_conn_lock);
+    for (int i = 0; i < YTM_AUDIO_CONN_POOL_SIZE; i++) {
+        AudioConnEntry *e = g_audio_conn_pool[i];
+        if (e && e->port == port && _wcsicmp(e->host, whost) == 0) {
+            e->last_used = ++g_audio_conn_tick;
+            InterlockedIncrement(&e->ref_count);
+            ReleaseSRWLockExclusive(&g_audio_conn_lock);
+            return e;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_audio_conn_lock);
+
+    HINTERNET hConn = WinHttpConnect(sess, whost, port, 0);
+    if (!hConn) return NULL;
+
+    AudioConnEntry *fresh = (AudioConnEntry *)calloc(1, sizeof(AudioConnEntry));
+    if (!fresh) {
+        WinHttpCloseHandle(hConn);
+        return NULL;
+    }
+    memcpy(fresh->host, whost, (hlen + 1) * sizeof(wchar_t));
+    fresh->port = port;
+    fresh->hConnect = hConn;
+    fresh->ref_count = 2;
+
+    AudioConnEntry *evicted = NULL;
+    AcquireSRWLockExclusive(&g_audio_conn_lock);
+    for (int i = 0; i < YTM_AUDIO_CONN_POOL_SIZE; i++) {
+        AudioConnEntry *e = g_audio_conn_pool[i];
+        if (e && e->port == port && _wcsicmp(e->host, whost) == 0) {
+            e->last_used = ++g_audio_conn_tick;
+            InterlockedIncrement(&e->ref_count);
+            ReleaseSRWLockExclusive(&g_audio_conn_lock);
+            WinHttpCloseHandle(fresh->hConnect);
+            free(fresh);
+            return e;
+        }
+    }
+
+    int slot = -1;
+    uint64_t oldest_tick = UINT64_MAX;
+    for (int i = 0; i < YTM_AUDIO_CONN_POOL_SIZE; i++) {
+        if (!g_audio_conn_pool[i]) {
+            slot = i;
+            break;
+        }
+        if (g_audio_conn_pool[i]->last_used < oldest_tick) {
+            oldest_tick = g_audio_conn_pool[i]->last_used;
+            slot = i;
+        }
+    }
+    fresh->last_used = ++g_audio_conn_tick;
+    evicted = g_audio_conn_pool[slot];
+    g_audio_conn_pool[slot] = fresh;
+    ReleaseSRWLockExclusive(&g_audio_conn_lock);
+
+    if (evicted) {
+        audio_conn_release(evicted);
+    }
+    return fresh;
 }
 
 // ============================================================================
@@ -432,6 +582,7 @@ static int audio_http_fetch_once(
     const char *url,
     const char *ua,
     const char *range_header,
+    size_t initial_cap,
     TrackCancel *cancel_ref,
     uint8_t **out_data,
     size_t *out_len,
@@ -510,9 +661,9 @@ static int audio_http_fetch_once(
     }
     wpath[wp] = L'\0';
 
-    HINTERNET hConn = WinHttpConnect(sess, whost, uc.nPort, 0);
+    AudioConnEntry *conn = audio_conn_acquire(sess, whost, uc.nPort);
     free(whost);
-    if (!hConn) {
+    if (!conn) {
         free(wpath);
         free(wurl);
         snprintf(err_buf, err_sz, "WinHttpConnect failed (%lu)", GetLastError());
@@ -520,12 +671,12 @@ static int audio_http_fetch_once(
     }
 
     HINTERNET hReq = WinHttpOpenRequest(
-        hConn, L"GET", wpath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE
+        conn->hConnect, L"GET", wpath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE
     );
     free(wpath);
     free(wurl);
     if (!hReq) {
-        WinHttpCloseHandle(hConn);
+        audio_conn_release(conn);
         snprintf(err_buf, err_sz, "WinHttpOpenRequest failed (%lu)", GetLastError());
         return 0;
     }
@@ -533,7 +684,7 @@ static int audio_http_fetch_once(
     // Register request handle so shutdown/cancel aborts blocked reads immediately
     if (!track_cancel_register_req(cancel_ref, hReq)) {
         WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConn);
+        audio_conn_release(conn);
         snprintf(err_buf, err_sz, "Cancelled");
         return 0;
     }
@@ -587,7 +738,7 @@ static int audio_http_fetch_once(
         if (track_cancel_unregister_req(cancel_ref, hReq)) {
             WinHttpCloseHandle(hReq);
         }
-        WinHttpCloseHandle(hConn);
+        audio_conn_release(conn);
         snprintf(err_buf, err_sz, "HTTP request error (%lu)", err);
         return 0;
     }
@@ -605,7 +756,7 @@ static int audio_http_fetch_once(
         if (track_cancel_unregister_req(cancel_ref, hReq)) {
             WinHttpCloseHandle(hReq);
         }
-        WinHttpCloseHandle(hConn);
+        audio_conn_release(conn);
         snprintf(err_buf, err_sz, "Audio CDN returned HTTP %lu", status);
         return 0;
     }
@@ -641,14 +792,14 @@ static int audio_http_fetch_once(
         *out_discovered_total = total;
     }
 
-    size_t cap = YTM_CHUNK_SIZE;
+    size_t cap = (initial_cap > 0 && initial_cap <= YTM_MAX_CHUNK_READ_BYTES) ? initial_cap : YTM_CHUNK_SIZE;
     size_t total_read = 0;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
         if (track_cancel_unregister_req(cancel_ref, hReq)) {
             WinHttpCloseHandle(hReq);
         }
-        WinHttpCloseHandle(hConn);
+        audio_conn_release(conn);
         snprintf(err_buf, err_sz, "Out of memory reading audio chunk");
         return 0;
     }
@@ -710,7 +861,7 @@ static int audio_http_fetch_once(
     if (track_cancel_unregister_req(cancel_ref, hReq)) {
         WinHttpCloseHandle(hReq);
     }
-    WinHttpCloseHandle(hConn);
+    audio_conn_release(conn);
 
     if (!ok) {
         free(buf);
@@ -731,16 +882,13 @@ static int fetch_chunk_with_retries(
     char *err_buf,
     size_t err_sz
 ) {
-    uint64_t start = (uint64_t)chunk_idx * (uint64_t)YTM_CHUNK_SIZE;
-    if (start >= cs->total_len) {
+    uint64_t start = 0, end = 0;
+    if (!chunk_byte_range(chunk_idx, cs->total_len, &start, &end)) {
         *out_data = (uint8_t *)malloc(1);
         *out_len = 0;
         return (*out_data != NULL) ? 1 : 0;
     }
-    uint64_t end = start + (uint64_t)YTM_CHUNK_SIZE - 1;
-    if (end >= cs->total_len) {
-        end = cs->total_len - 1;
-    }
+    size_t req_cap = (size_t)(end - start + 1ULL);
 
     char *ranged_url = append_range_query(cs->url, start, end);
     if (!ranged_url) {
@@ -754,7 +902,7 @@ static int fetch_chunk_with_retries(
             snprintf(err_buf, err_sz, "Cancelled");
             break;
         }
-        if (audio_http_fetch_once(ranged_url, cs->ua, NULL, cs->cancel_ref, out_data, out_len, NULL, err_buf, err_sz)) {
+        if (audio_http_fetch_once(ranged_url, cs->ua, NULL, req_cap, cs->cancel_ref, out_data, out_len, NULL, err_buf, err_sz)) {
             success = 1;
             break;
         }
@@ -814,7 +962,7 @@ static DWORD WINAPI song_prefetch_thread(LPVOID param) {
                 ReleaseSRWLockExclusive(&cs->lock);
                 break;
             }
-            SleepConditionVariableSRW(&cs->cv, &cs->lock, 100, 0);
+            SleepConditionVariableSRW(&cs->cv, &cs->lock, 1000, 0);
             ReleaseSRWLockExclusive(&cs->lock);
             continue;
         }
@@ -866,9 +1014,10 @@ static ChunkedStream *chunked_stream_open(
         return NULL;
     }
 
-    uint64_t first_end = (known_len > 0 && known_len - 1 < (uint64_t)(YTM_CHUNK_SIZE - 1))
+    uint64_t first_end = (known_len > 0 && known_len - 1 < (uint64_t)(YTM_FIRST_CHUNK_SIZE - 1))
         ? (known_len - 1)
-        : (uint64_t)(YTM_CHUNK_SIZE - 1);
+        : (uint64_t)(YTM_FIRST_CHUNK_SIZE - 1);
+    size_t first_cap = (size_t)(first_end + 1ULL);
 
     uint8_t *first_bytes = NULL;
     size_t first_len = 0;
@@ -886,7 +1035,7 @@ static ChunkedStream *chunked_stream_open(
                 snprintf(err_buf, err_sz, "Cancelled");
                 break;
             }
-            if (audio_http_fetch_once(chunk0_url, ua, NULL, cancel_ref, &first_bytes, &first_len, NULL, err_buf, err_sz)) {
+            if (audio_http_fetch_once(chunk0_url, ua, NULL, first_cap, cancel_ref, &first_bytes, &first_len, NULL, err_buf, err_sz)) {
                 ok = 1;
                 break;
             }
@@ -901,7 +1050,7 @@ static ChunkedStream *chunked_stream_open(
                 snprintf(err_buf, err_sz, "Cancelled");
                 break;
             }
-            if (audio_http_fetch_once(url, ua, range_hdr, cancel_ref, &first_bytes, &first_len, &discovered_total, err_buf, err_sz)) {
+            if (audio_http_fetch_once(url, ua, range_hdr, first_cap, cancel_ref, &first_bytes, &first_len, &discovered_total, err_buf, err_sz)) {
                 ok = 1;
                 break;
             }
@@ -922,7 +1071,7 @@ static ChunkedStream *chunked_stream_open(
         return NULL;
     }
 
-    size_t num_chunks = (size_t)((discovered_total - 1) / (uint64_t)YTM_CHUNK_SIZE) + 1;
+    size_t num_chunks = chunk_count_for_total(discovered_total);
     ChunkedStream *cs = (ChunkedStream *)calloc(1, sizeof(ChunkedStream));
     if (!cs) {
         free(first_bytes);
@@ -1046,8 +1195,9 @@ static HRESULT chunked_stream_read_at(
         if (chunked_stream_is_cancelled(cs)) {
             return E_ABORT;
         }
-        size_t chunk_idx = (size_t)(pos / (uint64_t)YTM_CHUNK_SIZE);
-        size_t chunk_off = (size_t)(pos % (uint64_t)YTM_CHUNK_SIZE);
+        size_t chunk_idx = 0;
+        size_t chunk_off = 0;
+        chunk_locate_offset(pos, &chunk_idx, &chunk_off);
 
         HRESULT hr = chunked_stream_ensure_chunk(cs, chunk_idx);
         if (FAILED(hr)) {
@@ -2119,6 +2269,1202 @@ static HRESULT aac_mft_pull_output(AacMftDecoder *dec, IMFSample **out_sample) {
 }
 
 // ============================================================================
+// Self-Contained EBML / WebM Demuxer + Direct CLSID_MSOpusDecoder MFT
+// (Zero IMFSourceReader / mfmkvsrcsnk / RTWorkQ overhead!)
+// ============================================================================
+
+#define YTM_WEBM_MAX_CUES         65536u
+#define YTM_WEBM_MAX_BLOCK_BYTES  (1024u * 1024u)
+#define YTM_WEBM_MAX_LACE_FRAMES  256u
+#define YTM_WEBM_RBUF_SIZE        16384u
+
+typedef struct WebmBufReader {
+    ChunkedStream *cs;
+    uint64_t pos;
+    uint64_t buf_off;
+    size_t   buf_len;
+    uint8_t  buf[YTM_WEBM_RBUF_SIZE];
+} WebmBufReader;
+
+static void webm_br_init(WebmBufReader *br, ChunkedStream *cs, uint64_t pos) {
+    br->cs = cs;
+    br->pos = pos;
+    br->buf_off = 0;
+    br->buf_len = 0;
+}
+
+static inline void webm_br_seek(WebmBufReader *br, uint64_t pos) {
+    if (pos > br->cs->total_len) pos = br->cs->total_len;
+    br->pos = pos;
+}
+
+static int webm_br_read(WebmBufReader *br, uint8_t *dst, size_t len) {
+    if (len == 0) return 1;
+    if (br->pos > br->cs->total_len || len > br->cs->total_len - br->pos) return 0;
+
+    // Fast path: fully inside buffered window
+    if (br->buf_len > 0 && br->pos >= br->buf_off &&
+        (br->pos - br->buf_off) + len <= br->buf_len) {
+        memcpy(dst, br->buf + (size_t)(br->pos - br->buf_off), len);
+        br->pos += len;
+        return 1;
+    }
+
+    // Large read: bypass small buffer directly from ChunkedStream
+    if (len >= YTM_WEBM_RBUF_SIZE / 2) {
+        if (!chunked_stream_read_exact(br->cs, br->pos, dst, len)) return 0;
+        br->pos += len;
+        return 1;
+    }
+
+    // Refill sequential buffer window at br->pos
+    size_t want = YTM_WEBM_RBUF_SIZE;
+    uint64_t avail_file = br->cs->total_len - br->pos;
+    if (avail_file < want) want = (size_t)avail_file;
+    size_t got = 0;
+    if (FAILED(chunked_stream_read_at(br->cs, br->pos, br->buf, want, &got)) || got < len) {
+        br->buf_len = 0;
+        return 0;
+    }
+    br->buf_off = br->pos;
+    br->buf_len = got;
+    memcpy(dst, br->buf, len);
+    br->pos += len;
+    return 1;
+}
+
+static int ebml_read_id(WebmBufReader *br, uint64_t limit, uint32_t *out_id) {
+    if (br->pos >= limit) return 0;
+    uint8_t b0 = 0;
+    if (!webm_br_read(br, &b0, 1)) return 0;
+    if (b0 == 0) return 0;
+
+    int len = 0;
+    if (b0 & 0x80u) len = 1;
+    else if (b0 & 0x40u) len = 2;
+    else if (b0 & 0x20u) len = 3;
+    else if (b0 & 0x10u) len = 4;
+    else return 0;
+
+    if ((uint64_t)(len - 1) > limit - br->pos) return 0;
+    uint32_t id = b0;
+    if (len > 1) {
+        uint8_t rest[3];
+        if (!webm_br_read(br, rest, (size_t)(len - 1))) return 0;
+        for (int i = 0; i < len - 1; i++) {
+            id = (id << 8) | rest[i];
+        }
+    }
+    *out_id = id;
+    return 1;
+}
+
+static int ebml_read_size(WebmBufReader *br, uint64_t limit, uint64_t *out_size, int *out_unknown) {
+    if (br->pos >= limit) return 0;
+    uint8_t b0 = 0;
+    if (!webm_br_read(br, &b0, 1)) return 0;
+    if (b0 == 0) return 0;
+
+    int len = 0;
+    uint8_t mask = 0x80u;
+    while (len < 8 && (b0 & mask) == 0) {
+        mask >>= 1;
+        len++;
+    }
+    len++; // 1..8
+    if (len > 8 || (uint64_t)(len - 1) > limit - br->pos) return 0;
+
+    uint64_t val = (uint64_t)(b0 & (uint8_t)(mask - 1u));
+    if (len > 1) {
+        uint8_t rest[7];
+        if (!webm_br_read(br, rest, (size_t)(len - 1))) return 0;
+        for (int i = 0; i < len - 1; i++) {
+            val = (val << 8) | rest[i];
+        }
+    }
+
+    uint64_t all_ones = (len == 8) ? 0x00FFFFFFFFFFFFFFULL : ((1ULL << (7 * len)) - 1ULL);
+    if (out_unknown) *out_unknown = (val == all_ones) ? 1 : 0;
+    *out_size = val;
+    return 1;
+}
+
+static int ebml_read_elem_hdr(
+    WebmBufReader *br,
+    uint64_t limit,
+    uint32_t *out_id,
+    uint64_t *out_data_off,
+    uint64_t *out_end,
+    int *out_unknown
+) {
+    uint32_t id = 0;
+    uint64_t sz = 0;
+    int unk = 0;
+    if (!ebml_read_id(br, limit, &id)) return 0;
+    if (!ebml_read_size(br, limit, &sz, &unk)) return 0;
+    uint64_t data_off = br->pos;
+    uint64_t end = limit;
+    if (!unk) {
+        if (sz > limit - data_off) {
+            end = limit;
+        } else {
+            end = data_off + sz;
+        }
+    }
+    *out_id = id;
+    *out_data_off = data_off;
+    *out_end = end;
+    if (out_unknown) *out_unknown = unk;
+    return 1;
+}
+
+static int ebml_read_uint_br(WebmBufReader *br, uint64_t size, uint64_t *out_val) {
+    if (size > 8) return 0;
+    uint64_t v = 0;
+    if (size > 0) {
+        uint8_t b[8];
+        if (!webm_br_read(br, b, (size_t)size)) return 0;
+        for (uint64_t i = 0; i < size; i++) {
+            v = (v << 8) | b[i];
+        }
+    }
+    *out_val = v;
+    return 1;
+}
+
+static int ebml_read_float_br(WebmBufReader *br, uint64_t size, double *out_val) {
+    if (size == 4) {
+        uint8_t b[4];
+        if (!webm_br_read(br, b, 4)) return 0;
+        uint32_t u = be32(b);
+        float f = 0.0f;
+        memcpy(&f, &u, sizeof(f));
+        *out_val = (double)f;
+        return 1;
+    } else if (size == 8) {
+        uint8_t b[8];
+        if (!webm_br_read(br, b, 8)) return 0;
+        uint64_t u = be64(b);
+        double d = 0.0;
+        memcpy(&d, &u, sizeof(d));
+        *out_val = d;
+        return 1;
+    }
+    return 0;
+}
+
+static int ebml_read_vint_mem(const uint8_t *buf, size_t *pos, size_t end, uint64_t *out_val, int *out_len) {
+    if (*pos >= end) return 0;
+    uint8_t b0 = buf[(*pos)++];
+    if (b0 == 0) return 0;
+
+    int len = 0;
+    uint8_t mask = 0x80u;
+    while (len < 8 && (b0 & mask) == 0) {
+        mask >>= 1;
+        len++;
+    }
+    len++;
+    if (len > 8 || (size_t)(len - 1) > end - *pos) return 0;
+
+    uint64_t val = (uint64_t)(b0 & (uint8_t)(mask - 1u));
+    for (int i = 1; i < len; i++) {
+        val = (val << 8) | buf[(*pos)++];
+    }
+    *out_val = val;
+    if (out_len) *out_len = len;
+    return 1;
+}
+
+typedef struct WebmCuePoint {
+    uint64_t time_ticks;
+    uint64_t cluster_off;
+} WebmCuePoint;
+
+typedef struct WebmDemux {
+    ChunkedStream *cs;
+    WebmBufReader br;
+
+    uint64_t segment_data_off;
+    uint64_t segment_end_off;
+    uint64_t first_cluster_off;
+    uint64_t cues_off;
+    uint64_t info_off;
+    uint64_t tracks_off;
+
+    uint64_t timecode_scale_ns;
+    double   duration_ticks;
+    int      has_duration;
+
+    uint64_t audio_track_num;
+    int      is_opus;
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint64_t codec_delay_ns;
+    uint64_t seek_preroll_ns;
+    uint8_t  opus_head[256];
+    size_t   opus_head_len;
+
+    WebmCuePoint *cues;
+    size_t   cue_count;
+    int      cues_loaded;
+    int      cues_sorted;
+
+    // Active Cluster & Block playback cursor
+    int      in_cluster;
+    uint64_t cluster_end_off;
+    uint64_t cluster_timecode;
+
+    uint8_t *block_buf;
+    size_t   block_cap;
+    size_t   block_len;
+    uint64_t block_pts_ticks;
+    uint32_t frame_offs[YTM_WEBM_MAX_LACE_FRAMES];
+    uint32_t frame_lens[YTM_WEBM_MAX_LACE_FRAMES];
+    uint32_t frame_count;
+    uint32_t frame_idx;
+} WebmDemux;
+
+static void webm_close(WebmDemux *dm) {
+    if (!dm) return;
+    free(dm->cues);
+    free(dm->block_buf);
+    memset(dm, 0, sizeof(*dm));
+}
+
+static inline uint64_t webm_ticks_to_ms(const WebmDemux *dm, uint64_t ticks) {
+    uint64_t sc = dm->timecode_scale_ns ? dm->timecode_scale_ns : 1000000ULL;
+    if (sc == 1000000ULL) return ticks;
+    uint64_t q = ticks / 1000000ULL;
+    uint64_t r = ticks % 1000000ULL;
+    return q * sc + (r * sc) / 1000000ULL;
+}
+
+static inline uint64_t webm_ticks_to_100ns(const WebmDemux *dm, uint64_t ticks) {
+    uint64_t sc = dm->timecode_scale_ns ? dm->timecode_scale_ns : 1000000ULL;
+    if (sc == 1000000ULL) return ticks * 10000ULL;
+    uint64_t q = ticks / 100ULL;
+    uint64_t r = ticks % 100ULL;
+    return q * sc + (r * sc) / 100ULL;
+}
+
+static double webm_duration_secs(const WebmDemux *dm) {
+    if (!dm->has_duration || !isfinite(dm->duration_ticks) || dm->duration_ticks <= 0.0) {
+        return 0.0;
+    }
+    uint64_t sc = dm->timecode_scale_ns ? dm->timecode_scale_ns : 1000000ULL;
+    return (dm->duration_ticks * (double)sc) / 1e9;
+}
+
+static void webm_parse_seekhead(WebmDemux *dm, uint64_t start, uint64_t end) {
+    webm_br_seek(&dm->br, start);
+    int safety = 0;
+    while (dm->br.pos < end && safety++ < 256) {
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (!ebml_read_elem_hdr(&dm->br, end, &id, &doff, &eend, NULL)) break;
+        if (id == 0x4DBBu) { // Seek
+            uint32_t seek_id = 0;
+            uint64_t seek_pos = 0;
+            int has_id = 0, has_pos = 0;
+            int inner = 0;
+            while (dm->br.pos < eend && inner++ < 16) {
+                uint32_t sid = 0;
+                uint64_t sdoff = 0, seend = 0;
+                if (!ebml_read_elem_hdr(&dm->br, eend, &sid, &sdoff, &seend, NULL)) break;
+                uint64_t slen = seend - sdoff;
+                if (sid == 0x53ABu && slen >= 1 && slen <= 4) { // SeekID
+                    uint64_t raw = 0;
+                    if (ebml_read_uint_br(&dm->br, slen, &raw)) {
+                        seek_id = (uint32_t)raw;
+                        has_id = 1;
+                    }
+                } else if (sid == 0x53ACu && slen <= 8) { // SeekPosition
+                    if (ebml_read_uint_br(&dm->br, slen, &seek_pos)) {
+                        has_pos = 1;
+                    }
+                }
+                webm_br_seek(&dm->br, seend);
+            }
+            if (has_id && has_pos && seek_pos <= dm->cs->total_len - dm->segment_data_off) {
+                uint64_t abs_off = dm->segment_data_off + seek_pos;
+                if (seek_id == 0x1C53BB6Bu && dm->cues_off == 0) dm->cues_off = abs_off;
+                else if (seek_id == 0x1549A966u && dm->info_off == 0) dm->info_off = abs_off;
+                else if (seek_id == 0x1654AE6Bu && dm->tracks_off == 0) dm->tracks_off = abs_off;
+            }
+        }
+        webm_br_seek(&dm->br, eend);
+    }
+}
+
+static void webm_parse_info(WebmDemux *dm, uint64_t start, uint64_t end) {
+    webm_br_seek(&dm->br, start);
+    int safety = 0;
+    while (dm->br.pos < end && safety++ < 256) {
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (!ebml_read_elem_hdr(&dm->br, end, &id, &doff, &eend, NULL)) break;
+        uint64_t slen = eend - doff;
+        if (id == 0x2AD7B1u && slen <= 8) { // TimecodeScale
+            uint64_t sc = 0;
+            if (ebml_read_uint_br(&dm->br, slen, &sc) && sc > 0 && sc <= 1000000000ULL) {
+                dm->timecode_scale_ns = sc;
+            }
+        } else if (id == 0x4489u && (slen == 4 || slen == 8)) { // Duration
+            double dur = 0.0;
+            if (ebml_read_float_br(&dm->br, slen, &dur) && isfinite(dur) && dur > 0.0) {
+                dm->duration_ticks = dur;
+                dm->has_duration = 1;
+            }
+        }
+        webm_br_seek(&dm->br, eend);
+    }
+}
+
+static void webm_parse_tracks(WebmDemux *dm, uint64_t start, uint64_t end) {
+    webm_br_seek(&dm->br, start);
+    int safety = 0;
+    while (dm->br.pos < end && safety++ < 128) {
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (!ebml_read_elem_hdr(&dm->br, end, &id, &doff, &eend, NULL)) break;
+        if (id == 0xAEu) { // TrackEntry
+            uint64_t tnum = 0;
+            uint64_t ttype = 0;
+            char codec_id[32] = {0};
+            uint8_t cpriv[256];
+            size_t cpriv_len = 0;
+            uint64_t cdelay = 0;
+            uint64_t preroll = 0;
+            uint32_t sr = 48000;
+            uint32_t ch = 2;
+
+            int inner = 0;
+            while (dm->br.pos < eend && inner++ < 128) {
+                uint32_t tid = 0;
+                uint64_t tdoff = 0, teend = 0;
+                if (!ebml_read_elem_hdr(&dm->br, eend, &tid, &tdoff, &teend, NULL)) break;
+                uint64_t tlen = teend - tdoff;
+                if (tid == 0xD7u && tlen <= 8) {
+                    ebml_read_uint_br(&dm->br, tlen, &tnum);
+                } else if (tid == 0x83u && tlen <= 8) {
+                    ebml_read_uint_br(&dm->br, tlen, &ttype);
+                } else if (tid == 0x86u && tlen > 0 && tlen < sizeof(codec_id)) {
+                    if (webm_br_read(&dm->br, (uint8_t *)codec_id, (size_t)tlen)) {
+                        codec_id[tlen] = '\0';
+                    }
+                } else if (tid == 0x63A2u && tlen > 0 && tlen <= sizeof(cpriv)) {
+                    if (webm_br_read(&dm->br, cpriv, (size_t)tlen)) {
+                        cpriv_len = (size_t)tlen;
+                    }
+                } else if (tid == 0x56AAu && tlen <= 8) {
+                    ebml_read_uint_br(&dm->br, tlen, &cdelay);
+                } else if (tid == 0x56BBu && tlen <= 8) {
+                    ebml_read_uint_br(&dm->br, tlen, &preroll);
+                } else if (tid == 0xE1u) { // Audio
+                    int ainner = 0;
+                    while (dm->br.pos < teend && ainner++ < 32) {
+                        uint32_t aid = 0;
+                        uint64_t adoff = 0, aeend = 0;
+                        if (!ebml_read_elem_hdr(&dm->br, teend, &aid, &adoff, &aeend, NULL)) break;
+                        uint64_t alen = aeend - adoff;
+                        if (aid == 0xB5u && (alen == 4 || alen == 8)) {
+                            double freq = 0.0;
+                            if (ebml_read_float_br(&dm->br, alen, &freq) && isfinite(freq) && freq >= 8000.0 && freq <= 192000.0) {
+                                sr = (uint32_t)freq;
+                            }
+                        } else if (aid == 0x9Fu && alen <= 8) {
+                            uint64_t c = 0;
+                            if (ebml_read_uint_br(&dm->br, alen, &c) && c >= 1 && c <= 8) {
+                                ch = (uint32_t)c;
+                            }
+                        }
+                        webm_br_seek(&dm->br, aeend);
+                    }
+                }
+                webm_br_seek(&dm->br, teend);
+            }
+
+            if ((ttype == 2 || ttype == 0) && strcmp(codec_id, "A_OPUS") == 0 && tnum > 0 && !dm->is_opus) {
+                dm->audio_track_num = tnum;
+                dm->is_opus = 1;
+                dm->sample_rate = sr ? sr : 48000;
+                dm->channels = ch ? ch : 2;
+                dm->codec_delay_ns = cdelay;
+                dm->seek_preroll_ns = preroll;
+                if (cpriv_len >= 19 && memcmp(cpriv, "OpusHead", 8) == 0) {
+                    memcpy(dm->opus_head, cpriv, cpriv_len);
+                    dm->opus_head_len = cpriv_len;
+                }
+            }
+        }
+        webm_br_seek(&dm->br, eend);
+    }
+}
+
+static void webm_parse_cues(WebmDemux *dm, uint64_t start, uint64_t end) {
+    if (dm->cues_loaded) return;
+    dm->cues_loaded = 1;
+    if (start >= end || end > dm->cs->total_len) return;
+    if (end - start > 4ULL * 1024ULL * 1024ULL) return; // Cap Cues at 4 MiB
+
+    size_t cap = 256;
+    WebmCuePoint *arr = (WebmCuePoint *)malloc(cap * sizeof(WebmCuePoint));
+    if (!arr) return;
+    size_t count = 0;
+    int sorted = 1;
+
+    webm_br_seek(&dm->br, start);
+    while (dm->br.pos < end && count < YTM_WEBM_MAX_CUES) {
+        if (chunked_stream_is_cancelled(dm->cs)) break;
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (!ebml_read_elem_hdr(&dm->br, end, &id, &doff, &eend, NULL)) break;
+        if (id == 0xBBu) { // CuePoint
+            uint64_t cue_time = 0;
+            uint64_t cluster_pos = 0;
+            int has_time = 0, has_pos = 0;
+            int matched_track = 0;
+            int inner = 0;
+            while (dm->br.pos < eend && inner++ < 32) {
+                uint32_t cid = 0;
+                uint64_t cdoff = 0, ceend = 0;
+                if (!ebml_read_elem_hdr(&dm->br, eend, &cid, &cdoff, &ceend, NULL)) break;
+                uint64_t clen = ceend - cdoff;
+                if (cid == 0xB3u && clen <= 8) { // CueTime
+                    if (ebml_read_uint_br(&dm->br, clen, &cue_time)) has_time = 1;
+                } else if (cid == 0xB7u) { // CueTrackPositions
+                    uint64_t ctrack = 0, cpos = 0;
+                    int has_cpos = 0;
+                    int pinner = 0;
+                    while (dm->br.pos < ceend && pinner++ < 16) {
+                        uint32_t pid = 0;
+                        uint64_t pdoff = 0, peend = 0;
+                        if (!ebml_read_elem_hdr(&dm->br, ceend, &pid, &pdoff, &peend, NULL)) break;
+                        uint64_t plen = peend - pdoff;
+                        if (pid == 0xF7u && plen <= 8) {
+                            ebml_read_uint_br(&dm->br, plen, &ctrack);
+                        } else if (pid == 0xF1u && plen <= 8) {
+                            if (ebml_read_uint_br(&dm->br, plen, &cpos)) has_cpos = 1;
+                        }
+                        webm_br_seek(&dm->br, peend);
+                    }
+                    if (has_cpos && (!matched_track || ctrack == dm->audio_track_num)) {
+                        cluster_pos = cpos;
+                        has_pos = 1;
+                        if (ctrack == dm->audio_track_num) matched_track = 1;
+                    }
+                }
+                webm_br_seek(&dm->br, ceend);
+            }
+            if (has_time && has_pos && cluster_pos < dm->cs->total_len - dm->segment_data_off) {
+                if (count >= cap) {
+                    size_t nc = cap * 2;
+                    if (nc > YTM_WEBM_MAX_CUES) nc = YTM_WEBM_MAX_CUES;
+                    WebmCuePoint *na = (WebmCuePoint *)realloc(arr, nc * sizeof(WebmCuePoint));
+                    if (!na) break;
+                    arr = na;
+                    cap = nc;
+                }
+                if (count > 0 && cue_time < arr[count - 1].time_ticks) {
+                    sorted = 0;
+                }
+                arr[count].time_ticks = cue_time;
+                arr[count].cluster_off = dm->segment_data_off + cluster_pos;
+                count++;
+            }
+        }
+        webm_br_seek(&dm->br, eend);
+    }
+
+    if (count > 0) {
+        dm->cues = arr;
+        dm->cue_count = count;
+        dm->cues_sorted = sorted;
+    } else {
+        free(arr);
+    }
+}
+
+static void webm_ensure_cues_loaded(WebmDemux *dm) {
+    if (dm->cues_loaded || dm->cues_off == 0 || dm->cues_off >= dm->segment_end_off) return;
+    uint64_t saved_pos = dm->br.pos;
+    webm_br_seek(&dm->br, dm->cues_off);
+    uint32_t id = 0;
+    uint64_t doff = 0, eend = 0;
+    if (ebml_read_elem_hdr(&dm->br, dm->segment_end_off, &id, &doff, &eend, NULL) && id == 0x1C53BB6Bu) {
+        webm_parse_cues(dm, doff, eend);
+    } else {
+        dm->cues_loaded = 1;
+    }
+    webm_br_seek(&dm->br, saved_pos);
+}
+
+static int webm_open(ChunkedStream *cs, WebmDemux *dm) {
+    memset(dm, 0, sizeof(*dm));
+    dm->cs = cs;
+    dm->timecode_scale_ns = 1000000ULL;
+    webm_br_init(&dm->br, cs, 0);
+
+    // Verify EBML header magic (0x1A45DFA3)
+    uint32_t top_id = 0;
+    uint64_t top_doff = 0, top_end = 0;
+    if (!ebml_read_elem_hdr(&dm->br, cs->total_len, &top_id, &top_doff, &top_end, NULL) ||
+        top_id != 0x1A45DFA3u) {
+        return 0;
+    }
+    webm_br_seek(&dm->br, top_end);
+
+    // Find Segment (0x18538067)
+    int seg_found = 0;
+    for (int i = 0; i < 8 && dm->br.pos < cs->total_len; i++) {
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (!ebml_read_elem_hdr(&dm->br, cs->total_len, &id, &doff, &eend, NULL)) break;
+        if (id == 0x18538067u) {
+            dm->segment_data_off = doff;
+            dm->segment_end_off = eend;
+            seg_found = 1;
+            break;
+        }
+        webm_br_seek(&dm->br, eend);
+    }
+    if (!seg_found) return 0;
+
+    // Scan Segment children until the first Cluster (bounded to avoid scanning whole file)
+    webm_br_seek(&dm->br, dm->segment_data_off);
+    int elems_scanned = 0;
+    while (dm->br.pos < dm->segment_end_off && elems_scanned++ < 64) {
+        uint64_t elem_start = dm->br.pos;
+        if (elem_start > dm->segment_data_off + 2ULL * 1024ULL * 1024ULL && dm->first_cluster_off == 0) {
+            break;
+        }
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (!ebml_read_elem_hdr(&dm->br, dm->segment_end_off, &id, &doff, &eend, NULL)) break;
+
+        if (id == 0x114D9B74u) { // SeekHead
+            webm_parse_seekhead(dm, doff, eend);
+            webm_br_seek(&dm->br, eend);
+        } else if (id == 0x1549A966u) { // Info
+            webm_parse_info(dm, doff, eend);
+            webm_br_seek(&dm->br, eend);
+        } else if (id == 0x1654AE6Bu) { // Tracks
+            webm_parse_tracks(dm, doff, eend);
+            webm_br_seek(&dm->br, eend);
+        } else if (id == 0x1C53BB6Bu) { // Cues before first Cluster (free to parse!)
+            webm_parse_cues(dm, doff, eend);
+            webm_br_seek(&dm->br, eend);
+        } else if (id == 0x1F43B675u) { // First Cluster!
+            dm->first_cluster_off = elem_start;
+            break;
+        } else {
+            webm_br_seek(&dm->br, eend);
+        }
+    }
+
+    // Follow SeekHead if Info or Tracks were placed after the first Cluster
+    if (!dm->has_duration && dm->info_off > 0 && dm->info_off < dm->segment_end_off) {
+        webm_br_seek(&dm->br, dm->info_off);
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (ebml_read_elem_hdr(&dm->br, dm->segment_end_off, &id, &doff, &eend, NULL) && id == 0x1549A966u) {
+            webm_parse_info(dm, doff, eend);
+        }
+    }
+    if (!dm->is_opus && dm->tracks_off > 0 && dm->tracks_off < dm->segment_end_off) {
+        webm_br_seek(&dm->br, dm->tracks_off);
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (ebml_read_elem_hdr(&dm->br, dm->segment_end_off, &id, &doff, &eend, NULL) && id == 0x1654AE6Bu) {
+            webm_parse_tracks(dm, doff, eend);
+        }
+    }
+
+    if (!dm->is_opus || dm->audio_track_num == 0 || dm->first_cluster_off == 0) {
+        webm_close(dm);
+        return 0;
+    }
+
+    // Synthesize standard 19-byte OpusHead if CodecPrivate was omitted
+    if (dm->opus_head_len < 19) {
+        static const uint8_t DEFAULT_OPUS_HEAD[19] = {
+            'O','p','u','s','H','e','a','d',
+            1, 2, 0x38, 0x01, 0x80, 0xBB, 0x00, 0x00, 0x00, 0x00, 0
+        };
+        memcpy(dm->opus_head, DEFAULT_OPUS_HEAD, 19);
+        dm->opus_head[9] = (uint8_t)(dm->channels ? dm->channels : 2);
+        dm->opus_head_len = 19;
+    }
+
+    // Position reader at the first Cluster
+    dm->in_cluster = 0;
+    dm->frame_count = 0;
+    dm->frame_idx = 0;
+    webm_br_seek(&dm->br, dm->first_cluster_off);
+    return 1;
+}
+
+static int webm_is_segment_child_id(uint32_t id) {
+    return id == 0x1F43B675u || // Cluster
+           id == 0x1C53BB6Bu || // Cues
+           id == 0x1254C367u || // Tags
+           id == 0x114D9B74u || // SeekHead
+           id == 0x1549A966u || // Info
+           id == 0x1654AE6Bu || // Tracks
+           id == 0x1043A770u || // Chapters
+           id == 0x1941A469u;   // Attachments
+}
+
+static int webm_parse_block_into_frames(WebmDemux *dm, size_t blen) {
+    dm->frame_count = 0;
+    dm->frame_idx = 0;
+    if (blen < 4) return 0;
+
+    const uint8_t *b = dm->block_buf;
+    size_t pos = 0;
+    uint64_t track_num = 0;
+    if (!ebml_read_vint_mem(b, &pos, blen, &track_num, NULL)) return 0;
+    if (track_num != dm->audio_track_num) return 0;
+    if (pos + 3 > blen) return 0;
+
+    int16_t rel_tc = (int16_t)(((uint16_t)b[pos] << 8) | (uint16_t)b[pos + 1]);
+    uint8_t flags = b[pos + 2];
+    pos += 3;
+
+    int64_t abs_ticks = (int64_t)dm->cluster_timecode + (int64_t)rel_tc;
+    if (abs_ticks < 0) abs_ticks = 0;
+    dm->block_pts_ticks = (uint64_t)abs_ticks;
+
+    uint8_t lacing = (uint8_t)((flags >> 1) & 0x03u);
+    if (lacing == 0) {
+        // No lacing: single Opus packet
+        if (pos >= blen) return 0;
+        dm->frame_offs[0] = (uint32_t)pos;
+        dm->frame_lens[0] = (uint32_t)(blen - pos);
+        dm->frame_count = 1;
+        return 1;
+    }
+
+    if (pos >= blen) return 0;
+    uint32_t nframes = (uint32_t)b[pos++] + 1u;
+    if (nframes > YTM_WEBM_MAX_LACE_FRAMES) return 0;
+
+    if (lacing == 1) {
+        // Xiph lacing
+        uint32_t lens[YTM_WEBM_MAX_LACE_FRAMES];
+        uint64_t sum = 0;
+        for (uint32_t i = 0; i < nframes - 1; i++) {
+            uint32_t fsz = 0;
+            for (;;) {
+                if (pos >= blen) return 0;
+                uint8_t v = b[pos++];
+                fsz += v;
+                if (fsz > blen) return 0;
+                if (v != 255) break;
+            }
+            lens[i] = fsz;
+            sum += fsz;
+        }
+        if (pos > blen || sum > (uint64_t)(blen - pos)) return 0;
+        lens[nframes - 1] = (uint32_t)((blen - pos) - (size_t)sum);
+        uint32_t foff = (uint32_t)pos;
+        for (uint32_t i = 0; i < nframes; i++) {
+            dm->frame_offs[i] = foff;
+            dm->frame_lens[i] = lens[i];
+            foff += lens[i];
+        }
+        dm->frame_count = nframes;
+        return 1;
+    } else if (lacing == 2) {
+        // Fixed-size lacing
+        size_t rem = blen - pos;
+        if (rem == 0 || (rem % nframes) != 0) return 0;
+        uint32_t fsz = (uint32_t)(rem / nframes);
+        uint32_t foff = (uint32_t)pos;
+        for (uint32_t i = 0; i < nframes; i++) {
+            dm->frame_offs[i] = foff;
+            dm->frame_lens[i] = fsz;
+            foff += fsz;
+        }
+        dm->frame_count = nframes;
+        return 1;
+    } else {
+        // EBML lacing
+        uint32_t lens[YTM_WEBM_MAX_LACE_FRAMES];
+        uint64_t first_sz = 0;
+        if (!ebml_read_vint_mem(b, &pos, blen, &first_sz, NULL) || first_sz > blen) return 0;
+        int64_t cur_sz = (int64_t)first_sz;
+        lens[0] = (uint32_t)first_sz;
+        uint64_t sum = first_sz;
+        for (uint32_t i = 1; i < nframes - 1; i++) {
+            uint64_t raw = 0;
+            int vlen = 0;
+            if (!ebml_read_vint_mem(b, &pos, blen, &raw, &vlen)) return 0;
+            int64_t bias = (1LL << (7 * vlen - 1)) - 1LL;
+            int64_t delta = (int64_t)raw - bias;
+            cur_sz += delta;
+            if (cur_sz < 0 || (uint64_t)cur_sz > blen) return 0;
+            lens[i] = (uint32_t)cur_sz;
+            sum += (uint64_t)cur_sz;
+        }
+        if (pos > blen || sum > (uint64_t)(blen - pos)) return 0;
+        lens[nframes - 1] = (uint32_t)((blen - pos) - (size_t)sum);
+        uint32_t foff = (uint32_t)pos;
+        for (uint32_t i = 0; i < nframes; i++) {
+            dm->frame_offs[i] = foff;
+            dm->frame_lens[i] = lens[i];
+            foff += lens[i];
+        }
+        dm->frame_count = nframes;
+        return 1;
+    }
+}
+
+static int webm_read_block_payload(WebmDemux *dm, uint64_t doff, uint64_t eend) {
+    if (eend <= doff) return 0;
+    uint64_t blen64 = eend - doff;
+    if (blen64 > YTM_WEBM_MAX_BLOCK_BYTES) {
+        webm_br_seek(&dm->br, eend);
+        return 0;
+    }
+    size_t blen = (size_t)blen64;
+    if (blen > dm->block_cap) {
+        size_t nc = (blen < 8192u) ? 8192u : (blen + 4096u);
+        if (nc > YTM_WEBM_MAX_BLOCK_BYTES) nc = YTM_WEBM_MAX_BLOCK_BYTES;
+        uint8_t *nb = (uint8_t *)realloc(dm->block_buf, nc);
+        if (!nb) return -1;
+        dm->block_buf = nb;
+        dm->block_cap = nc;
+    }
+    if (!webm_br_read(&dm->br, dm->block_buf, blen)) {
+        return chunked_stream_is_cancelled(dm->cs) ? -1 : 0;
+    }
+    dm->block_len = blen;
+    return webm_parse_block_into_frames(dm, blen);
+}
+
+// Returns 1 on packet, 0 on EOF, -1 on cancel/error
+static int webm_next_packet(
+    WebmDemux *dm,
+    const uint8_t **out_data,
+    uint32_t *out_len,
+    uint64_t *out_pts_ms,
+    uint64_t *out_pts_100ns
+) {
+    for (;;) {
+        if (dm->frame_idx < dm->frame_count) {
+            uint32_t idx = dm->frame_idx++;
+            *out_data = dm->block_buf + dm->frame_offs[idx];
+            *out_len = dm->frame_lens[idx];
+            // Offset laced frames by 20ms each (standard WebM Opus frame step) if multiple frames in block
+            uint64_t base_ms = webm_ticks_to_ms(dm, dm->block_pts_ticks);
+            uint64_t base_100ns = webm_ticks_to_100ns(dm, dm->block_pts_ticks);
+            *out_pts_ms = base_ms + (uint64_t)idx * 20ULL;
+            *out_pts_100ns = base_100ns + (uint64_t)idx * 200000ULL;
+            return 1;
+        }
+
+        if (chunked_stream_is_cancelled(dm->cs)) return -1;
+
+        if (!dm->in_cluster) {
+            if (dm->br.pos >= dm->segment_end_off) return 0;
+            uint32_t id = 0;
+            uint64_t doff = 0, eend = 0;
+            if (!ebml_read_elem_hdr(&dm->br, dm->segment_end_off, &id, &doff, &eend, NULL)) {
+                return chunked_stream_is_cancelled(dm->cs) ? -1 : 0;
+            }
+            if (id == 0x1F43B675u) { // Cluster
+                dm->in_cluster = 1;
+                dm->cluster_end_off = eend;
+                dm->cluster_timecode = 0;
+            } else {
+                webm_br_seek(&dm->br, eend);
+            }
+            continue;
+        }
+
+        if (dm->br.pos >= dm->cluster_end_off) {
+            dm->in_cluster = 0;
+            continue;
+        }
+
+        uint64_t elem_start = dm->br.pos;
+        uint32_t id = 0;
+        uint64_t doff = 0, eend = 0;
+        if (!ebml_read_elem_hdr(&dm->br, dm->cluster_end_off, &id, &doff, &eend, NULL)) {
+            return chunked_stream_is_cancelled(dm->cs) ? -1 : 0;
+        }
+
+        if (webm_is_segment_child_id(id)) {
+            // Reached next top-level Segment element (e.g. unknown-size Cluster ended)
+            webm_br_seek(&dm->br, elem_start);
+            dm->in_cluster = 0;
+            continue;
+        }
+
+        if (id == 0xE7u) { // Cluster Timecode
+            uint64_t tc = 0;
+            if (ebml_read_uint_br(&dm->br, eend - doff, &tc)) {
+                dm->cluster_timecode = tc;
+            }
+            webm_br_seek(&dm->br, eend);
+        } else if (id == 0xA3u) { // SimpleBlock
+            int r = webm_read_block_payload(dm, doff, eend);
+            if (r < 0) return -1;
+            webm_br_seek(&dm->br, eend);
+        } else if (id == 0xA0u) { // BlockGroup
+            int inner = 0;
+            while (dm->br.pos < eend && inner++ < 16) {
+                uint32_t bid = 0;
+                uint64_t bdoff = 0, beend = 0;
+                if (!ebml_read_elem_hdr(&dm->br, eend, &bid, &bdoff, &beend, NULL)) break;
+                if (bid == 0xA1u) { // Block
+                    int r = webm_read_block_payload(dm, bdoff, beend);
+                    if (r < 0) return -1;
+                }
+                webm_br_seek(&dm->br, beend);
+            }
+            webm_br_seek(&dm->br, eend);
+        } else {
+            webm_br_seek(&dm->br, eend);
+        }
+    }
+}
+
+static int webm_seek_secs(WebmDemux *dm, double target_secs) {
+    target_secs = audio_clamp_secs(target_secs);
+    // Step back ~80ms for Opus SeekPreRoll so MDCT/SILK state converges smoothly
+    double preroll_secs = (target_secs > 0.08) ? (target_secs - 0.08) : 0.0;
+    uint64_t sc = dm->timecode_scale_ns ? dm->timecode_scale_ns : 1000000ULL;
+    uint64_t target_ticks = (uint64_t)((preroll_secs * 1e9) / (double)sc);
+    uint64_t preroll_ms = (uint64_t)(preroll_secs * 1000.0);
+
+    dm->in_cluster = 0;
+    dm->frame_count = 0;
+    dm->frame_idx = 0;
+
+    webm_ensure_cues_loaded(dm);
+
+    uint64_t cluster_off = dm->first_cluster_off;
+    if (dm->cue_count > 0) {
+        size_t best = 0;
+        if (dm->cues_sorted) {
+            size_t lo = 0, hi = dm->cue_count;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (dm->cues[mid].time_ticks <= target_ticks) {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < dm->cue_count; i++) {
+                if (dm->cues[i].time_ticks <= target_ticks) {
+                    best = i;
+                }
+            }
+        }
+        cluster_off = dm->cues[best].cluster_off;
+    } else if (target_ticks > 0) {
+        // Fallback when file has no Cues: scan Cluster headers linearly
+        webm_br_seek(&dm->br, dm->first_cluster_off);
+        uint64_t best_off = dm->first_cluster_off;
+        int scanned = 0;
+        while (dm->br.pos < dm->segment_end_off && scanned++ < 65536) {
+            if (chunked_stream_is_cancelled(dm->cs)) return 0;
+            uint64_t cstart = dm->br.pos;
+            uint32_t id = 0;
+            uint64_t doff = 0, eend = 0;
+            int unk = 0;
+            if (!ebml_read_elem_hdr(&dm->br, dm->segment_end_off, &id, &doff, &eend, &unk)) break;
+            if (id == 0x1F43B675u) {
+                uint64_t tc = 0;
+                int has_tc = 0;
+                int inner = 0;
+                while (dm->br.pos < eend && inner++ < 8) {
+                    uint32_t cid = 0;
+                    uint64_t cdoff = 0, ceend = 0;
+                    if (!ebml_read_elem_hdr(&dm->br, eend, &cid, &cdoff, &ceend, NULL)) break;
+                    if (cid == 0xE7u) {
+                        if (ebml_read_uint_br(&dm->br, ceend - cdoff, &tc)) has_tc = 1;
+                        break;
+                    }
+                    webm_br_seek(&dm->br, ceend);
+                }
+                if (has_tc && tc > target_ticks) {
+                    break;
+                }
+                best_off = cstart;
+                if (unk) break;
+            }
+            webm_br_seek(&dm->br, eend);
+        }
+        cluster_off = best_off;
+    }
+
+    webm_br_seek(&dm->br, cluster_off);
+
+    // Advance packet cursor inside the chosen cluster(s) until preroll_ms is reached
+    if (preroll_ms > 0) {
+        for (int guard = 0; guard < 4096; guard++) {
+            const uint8_t *pkt = NULL;
+            uint32_t plen = 0;
+            uint64_t pts_ms = 0, pts_100ns = 0;
+            int r = webm_next_packet(dm, &pkt, &plen, &pts_ms, &pts_100ns);
+            if (r < 0) return 0;
+            if (r == 0) return 1;
+            if (pts_ms >= preroll_ms) {
+                // Step back 1 frame index so this packet is the first one decoded
+                if (dm->frame_idx > 0) dm->frame_idx--;
+                break;
+            }
+        }
+    }
+    return 1;
+}
+
+// ============================================================================
+// Direct CLSID_MSOpusDecoder MFT Wrapper (Zero Per-Packet COM/Heap Allocations!)
+// ============================================================================
+
+typedef struct OpusMftDecoder {
+    IMFTransform *mft;
+    uint32_t dec_rate;
+    uint32_t dec_ch;
+    int output_is_float;
+    int mft_provides_samples;
+    DWORD out_buf_size;
+
+    // Reusable pre-allocated input & output IMFSample + IMFMediaBuffer
+    IMFSample *in_sample;
+    IMFMediaBuffer *in_buf;
+    DWORD in_buf_cap;
+
+    IMFSample *out_sample;
+    IMFMediaBuffer *out_buf;
+} OpusMftDecoder;
+
+static void opus_mft_close(OpusMftDecoder *dec) {
+    if (!dec) return;
+    if (dec->in_buf) { IMFMediaBuffer_Release(dec->in_buf); dec->in_buf = NULL; }
+    if (dec->in_sample) { IMFSample_Release(dec->in_sample); dec->in_sample = NULL; }
+    if (dec->out_buf) { IMFMediaBuffer_Release(dec->out_buf); dec->out_buf = NULL; }
+    if (dec->out_sample) { IMFSample_Release(dec->out_sample); dec->out_sample = NULL; }
+    if (dec->mft) { IMFTransform_Release(dec->mft); dec->mft = NULL; }
+}
+
+static HRESULT opus_mft_select_output_type(OpusMftDecoder *dec) {
+    IMFMediaType *best_float = NULL;
+    IMFMediaType *best_pcm = NULL;
+
+    for (DWORD i = 0; i < 64; i++) {
+        IMFMediaType *pType = NULL;
+        HRESULT hr = IMFTransform_GetOutputAvailableType(dec->mft, 0, i, &pType);
+        if (hr == MF_E_NO_MORE_TYPES) break;
+        if (FAILED(hr) || !pType) continue;
+
+        GUID sub = {0};
+        if (SUCCEEDED(IMFMediaType_GetGUID(pType, &MF_MT_SUBTYPE, &sub))) {
+            UINT32 ch = 0, sr = 0;
+            IMFMediaType_GetUINT32(pType, &MF_MT_AUDIO_NUM_CHANNELS, &ch);
+            IMFMediaType_GetUINT32(pType, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+            if (IsEqualGUID(&sub, &MFAudioFormat_Float)) {
+                if (!best_float || (ch == 2 && sr == 48000)) {
+                    if (best_float) IMFMediaType_Release(best_float);
+                    best_float = pType;
+                    pType = NULL;
+                }
+            } else if (IsEqualGUID(&sub, &MFAudioFormat_PCM)) {
+                UINT32 bps = 0;
+                IMFMediaType_GetUINT32(pType, &MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
+                if (bps == 16 && (!best_pcm || (ch == 2 && sr == 48000))) {
+                    if (best_pcm) IMFMediaType_Release(best_pcm);
+                    best_pcm = pType;
+                    pType = NULL;
+                }
+            }
+        }
+        if (pType) IMFMediaType_Release(pType);
+    }
+
+    IMFMediaType *chosen = best_float ? best_float : best_pcm;
+    if (!chosen) return MF_E_TOPO_CODEC_NOT_FOUND;
+    dec->output_is_float = (best_float != NULL) ? 1 : 0;
+
+    HRESULT hr = IMFTransform_SetOutputType(dec->mft, 0, chosen, 0);
+    if (best_float && best_float != chosen) IMFMediaType_Release(best_float);
+    if (best_pcm && best_pcm != chosen) IMFMediaType_Release(best_pcm);
+    if (FAILED(hr)) {
+        IMFMediaType_Release(chosen);
+        return hr;
+    }
+
+    UINT32 sr = 48000, ch = 2;
+    IMFMediaType_GetUINT32(chosen, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+    IMFMediaType_GetUINT32(chosen, &MF_MT_AUDIO_NUM_CHANNELS, &ch);
+    IMFMediaType_Release(chosen);
+
+    dec->dec_rate = sr > 0 ? sr : 48000;
+    dec->dec_ch = ch > 0 ? ch : 2;
+
+    MFT_OUTPUT_STREAM_INFO osi;
+    memset(&osi, 0, sizeof(osi));
+    if (SUCCEEDED(IMFTransform_GetOutputStreamInfo(dec->mft, 0, &osi))) {
+        dec->mft_provides_samples =
+            (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) ? 1 : 0;
+        dec->out_buf_size = (osi.cbSize > 65536u) ? osi.cbSize : 65536u;
+    } else {
+        dec->mft_provides_samples = 0;
+        dec->out_buf_size = 65536u;
+    }
+
+    // Pre-allocate or grow reusable output IMFSample + IMFMediaBuffer
+    if (!dec->mft_provides_samples) {
+        if (dec->out_buf) { IMFMediaBuffer_Release(dec->out_buf); dec->out_buf = NULL; }
+        if (dec->out_sample) { IMFSample_Release(dec->out_sample); dec->out_sample = NULL; }
+        hr = MFCreateSample(&dec->out_sample);
+        if (FAILED(hr) || !dec->out_sample) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        hr = MFCreateMemoryBuffer(dec->out_buf_size, &dec->out_buf);
+        if (FAILED(hr) || !dec->out_buf) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        IMFSample_AddBuffer(dec->out_sample, dec->out_buf);
+    }
+    return S_OK;
+}
+
+static HRESULT opus_mft_init(OpusMftDecoder *dec, const WebmDemux *dm) {
+    memset(dec, 0, sizeof(*dec));
+    dec->dec_rate = 48000;
+    dec->dec_ch = dm->channels ? dm->channels : 2;
+
+    // Direct CoCreateInstance of Windows built-in MSOpusDecoder (NO MFStartup / RTWorkQ needed!)
+    HRESULT hr = CoCreateInstance(
+        &YTM_CLSID_MSOpusDecoder,
+        NULL,
+        CLSCTX_INPROC_SERVER,
+        &YTM_IID_IMFTransform,
+        (void **)&dec->mft
+    );
+    if (FAILED(hr) || !dec->mft) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    IMFMediaType *pIn = NULL;
+    hr = MFCreateMediaType(&pIn);
+    if (FAILED(hr) || !pIn) {
+        opus_mft_close(dec);
+        return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    }
+
+    IMFMediaType_SetGUID(pIn, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(pIn, &MF_MT_SUBTYPE, &YTM_MFAudioFormat_Opus);
+    IMFMediaType_SetUINT32(pIn, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+    IMFMediaType_SetUINT32(pIn, &MF_MT_AUDIO_NUM_CHANNELS, dec->dec_ch);
+    if (dm->opus_head_len >= 19) {
+        IMFMediaType_SetBlob(pIn, &MF_MT_USER_DATA, dm->opus_head, (UINT32)dm->opus_head_len);
+    }
+
+    hr = IMFTransform_SetInputType(dec->mft, 0, pIn, 0);
+    IMFMediaType_Release(pIn);
+    if (FAILED(hr)) {
+        opus_mft_close(dec);
+        return hr;
+    }
+
+    hr = opus_mft_select_output_type(dec);
+    if (FAILED(hr)) {
+        opus_mft_close(dec);
+        return hr;
+    }
+
+    // Pre-allocate ONE reusable input IMFSample + IMFMediaBuffer (16 KiB)
+    dec->in_buf_cap = 16384u;
+    hr = MFCreateSample(&dec->in_sample);
+    if (FAILED(hr) || !dec->in_sample) {
+        opus_mft_close(dec);
+        return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    }
+    hr = MFCreateMemoryBuffer(dec->in_buf_cap, &dec->in_buf);
+    if (FAILED(hr) || !dec->in_buf) {
+        opus_mft_close(dec);
+        return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    }
+    IMFSample_AddBuffer(dec->in_sample, dec->in_buf);
+
+    IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    return S_OK;
+}
+
+static HRESULT opus_mft_process_input(
+    OpusMftDecoder *dec,
+    const uint8_t *pkt,
+    uint32_t pkt_len,
+    LONGLONG ts_100ns,
+    LONGLONG dur_100ns
+) {
+    if (pkt_len > dec->in_buf_cap) {
+        DWORD new_cap = pkt_len + 4096u;
+        IMFMediaBuffer *nb = NULL;
+        HRESULT hr = MFCreateMemoryBuffer(new_cap, &nb);
+        if (FAILED(hr) || !nb) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        IMFSample_RemoveAllBuffers(dec->in_sample);
+        if (dec->in_buf) IMFMediaBuffer_Release(dec->in_buf);
+        dec->in_buf = nb;
+        dec->in_buf_cap = new_cap;
+        IMFSample_AddBuffer(dec->in_sample, dec->in_buf);
+    }
+
+    BYTE *pDst = NULL;
+    HRESULT hr = IMFMediaBuffer_Lock(dec->in_buf, &pDst, NULL, NULL);
+    if (FAILED(hr) || !pDst) return FAILED(hr) ? hr : E_FAIL;
+    memcpy(pDst, pkt, pkt_len);
+    IMFMediaBuffer_Unlock(dec->in_buf);
+    IMFMediaBuffer_SetCurrentLength(dec->in_buf, pkt_len);
+    IMFSample_SetSampleTime(dec->in_sample, ts_100ns);
+    IMFSample_SetSampleDuration(dec->in_sample, dur_100ns);
+    return IMFTransform_ProcessInput(dec->mft, 0, dec->in_sample, 0);
+}
+
+// Zero-alloc output pull: returns S_OK with *out_sample set and *owns_release=1 only if MFT allocated it.
+static HRESULT opus_mft_pull_output(OpusMftDecoder *dec, IMFSample **out_sample, int *owns_release) {
+    *out_sample = NULL;
+    *owns_release = 0;
+    for (int retry = 0; retry < 3; retry++) {
+        MFT_OUTPUT_DATA_BUFFER odb;
+        memset(&odb, 0, sizeof(odb));
+        odb.dwStreamID = 0;
+
+        if (!dec->mft_provides_samples && dec->out_sample && dec->out_buf) {
+            IMFMediaBuffer_SetCurrentLength(dec->out_buf, 0);
+            odb.pSample = dec->out_sample;
+        }
+
+        DWORD status = 0;
+        HRESULT hr = IMFTransform_ProcessOutput(dec->mft, 0, 1, &odb, &status);
+        if (odb.pEvents) {
+            IMFCollection_Release(odb.pEvents);
+            odb.pEvents = NULL;
+        }
+
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            hr = opus_mft_select_output_type(dec);
+            if (FAILED(hr)) return hr;
+            continue;
+        }
+        if (FAILED(hr)) {
+            return hr;
+        }
+        *out_sample = odb.pSample;
+        *owns_release = (odb.pSample != dec->out_sample) ? 1 : 0;
+        return S_OK;
+    }
+    return MF_E_TRANSFORM_NEED_MORE_INPUT;
+}
+
+// ============================================================================
 // Custom IMFByteStream + IMFAttributes COM Object (with BeginRead / EndRead)
 // ============================================================================
 
@@ -2680,9 +4026,12 @@ typedef struct AudioEngineState {
     uint64_t duration_ms;
     uint64_t track_generation;
     uint64_t finished_generation;
+    uint64_t meta_gen;
     uint64_t played_frames_at_output;
     uint32_t output_sample_rate;
     int32_t shutdown_flag;
+    int32_t render_paused;
+    int32_t decoder_waiting_ring;
 
     SRWLOCK str_lock;
     char last_error[512];
@@ -2691,6 +4040,7 @@ typedef struct AudioEngineState {
     SRWLOCK cancel_lock;
     TrackCancel *current_cancel;
 
+    SRWLOCK ring_reset_lock;
     SpscRing ring;
 
     CRITICAL_SECTION cmd_cs;
@@ -2700,6 +4050,9 @@ typedef struct AudioEngineState {
 
     HANDLE render_thread;
     HANDLE render_ready_event;
+    HANDLE render_wake_ev;
+    HANDLE shutdown_ev;
+    HANDLE ring_space_ev;
     HANDLE decoder_thread;
 } AudioEngineState;
 
@@ -2707,6 +4060,7 @@ static AudioEngineState g_audio = {
     .init_lock = SRWLOCK_INIT,
     .str_lock = SRWLOCK_INIT,
     .cancel_lock = SRWLOCK_INIT,
+    .ring_reset_lock = SRWLOCK_INIT,
     .output_sample_rate = 48000
 };
 
@@ -2715,23 +4069,47 @@ static inline int audio_is_initialized(void) {
 }
 
 static void audio_set_error(const char *msg) {
+    const char *src = msg ? msg : "";
+    int changed = 0;
     AcquireSRWLockExclusive(&g_audio.str_lock);
-    if (!msg) {
-        g_audio.last_error[0] = '\0';
-    } else {
-        snprintf(g_audio.last_error, sizeof(g_audio.last_error), "%s", msg);
+    if (strcmp(g_audio.last_error, src) != 0) {
+        snprintf(g_audio.last_error, sizeof(g_audio.last_error), "%s", src);
+        __atomic_add_fetch(&g_audio.meta_gen, 1, __ATOMIC_SEQ_CST);
+        changed = 1;
     }
     ReleaseSRWLockExclusive(&g_audio.str_lock);
+    if (changed) {
+        ytm_os_wake_ui();
+    }
 }
 
 static void audio_set_codec_label(const char *label) {
+    const char *src = label ? label : "";
+    int changed = 0;
     AcquireSRWLockExclusive(&g_audio.str_lock);
-    if (!label) {
-        g_audio.codec_label[0] = '\0';
-    } else {
-        snprintf(g_audio.codec_label, sizeof(g_audio.codec_label), "%s", label);
+    if (strcmp(g_audio.codec_label, src) != 0) {
+        snprintf(g_audio.codec_label, sizeof(g_audio.codec_label), "%s", src);
+        __atomic_add_fetch(&g_audio.meta_gen, 1, __ATOMIC_SEQ_CST);
+        changed = 1;
     }
     ReleaseSRWLockExclusive(&g_audio.str_lock);
+    if (changed) {
+        ytm_os_wake_ui();
+    }
+}
+
+static inline void audio_set_buffering(int32_t val) {
+    int32_t v = val ? 1 : 0;
+    int32_t prev = __atomic_exchange_n(&g_audio.buffering, v, __ATOMIC_SEQ_CST);
+    if (prev != v) {
+        ytm_os_wake_ui();
+    }
+}
+
+static inline void audio_signal_render_wake(void) {
+    if (g_audio.render_wake_ev) {
+        SetEvent(g_audio.render_wake_ev);
+    }
 }
 
 static inline float audio_effective_gain(void) {
@@ -2755,6 +4133,41 @@ static void cmd_queue_push(AudioCmd *cmd) {
     }
     WakeConditionVariable(&g_audio.cmd_cv);
     LeaveCriticalSection(&g_audio.cmd_cs);
+    if (g_audio.ring_space_ev) {
+        SetEvent(g_audio.ring_space_ev);
+    }
+}
+
+static int cmd_queue_has_pending(void) {
+    EnterCriticalSection(&g_audio.cmd_cs);
+    int has = (g_audio.cmd_head != NULL) ? 1 : 0;
+    LeaveCriticalSection(&g_audio.cmd_cs);
+    return has;
+}
+
+static void audio_wait_ring_space(const TrackCancel *cancel_ref, DWORD timeout_ms) {
+    __atomic_store_n(&g_audio.decoder_waiting_ring, 1, __ATOMIC_SEQ_CST);
+    if (ring_occupied(&g_audio.ring) >= (YTM_RING_CAP / 2) &&
+        !cmd_queue_has_pending() &&
+        !track_cancel_is_set(cancel_ref) &&
+        __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) == 0) {
+        if (g_audio.ring_space_ev && g_audio.shutdown_ev) {
+            DWORD wait_ms = (__atomic_load_n(&g_audio.playing, __ATOMIC_RELAXED) == 0) ? INFINITE : timeout_ms;
+            HANDLE w[2] = { g_audio.ring_space_ev, g_audio.shutdown_ev };
+            WaitForMultipleObjects(2, w, FALSE, wait_ms);
+        } else {
+            Sleep(15);
+        }
+    }
+    __atomic_store_n(&g_audio.decoder_waiting_ring, 0, __ATOMIC_RELEASE);
+}
+
+static inline void audio_maybe_wake_decoder_ring(void) {
+    if (__atomic_load_n(&g_audio.decoder_waiting_ring, __ATOMIC_ACQUIRE) != 0 &&
+        ring_occupied(&g_audio.ring) < (YTM_RING_CAP / 2) &&
+        g_audio.ring_space_ev) {
+        SetEvent(g_audio.ring_space_ev);
+    }
 }
 
 static void cmd_queue_push_front(AudioCmd *cmd) {
@@ -3049,21 +4462,70 @@ static int run_wasapi_render_loop(float *current_gain, float *env_peak, int *sig
         IAudioRenderClient_ReleaseBuffer(pRender, buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT);
     }
 
-    hr = IAudioClient_Start(pClient);
-    if (FAILED(hr)) goto cleanup;
-
     if (!*signaled_ready) {
         *signaled_ready = 1;
         SetEvent(g_audio.render_ready_event);
     }
 
     result = 1;
+    int client_running = 0;
+    uint32_t silent_frames = 0;
+    const uint32_t silence_stop_frames = (sr * 150u) / 1000u;
 
     while (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) == 0) {
+        // Auto-pause WASAPI when silent/paused -> 0.0 Mcyc/s idle CPU & <1ms shutdown!
+        if (!client_running) {
+            AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+            __atomic_store_n(&g_audio.render_paused, 1, __ATOMIC_RELEASE);
+            ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+
+            while (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) == 0) {
+                if (__atomic_exchange_n(&g_audio.flush_ring, 0, __ATOMIC_ACQ_REL) != 0) {
+                    AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+                    ring_clear_consumer(&g_audio.ring);
+                    ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+                    audio_maybe_wake_decoder_ring();
+                }
+                if (__atomic_load_n(&g_audio.playing, __ATOMIC_ACQUIRE) != 0) {
+                    break;
+                }
+                HANDLE waits[2] = { g_audio.render_wake_ev, g_audio.shutdown_ev };
+                WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            }
+            if (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) != 0) {
+                break;
+            }
+
+            AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+            __atomic_store_n(&g_audio.render_paused, 0, __ATOMIC_RELEASE);
+            ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+
+            IAudioClient_Reset(pClient);
+            BYTE *pPrime = NULL;
+            if (SUCCEEDED(IAudioRenderClient_GetBuffer(pRender, buffer_frames, &pPrime)) && pPrime) {
+                if (is_float) {
+                    render_frames_f32((float *)pPrime, buffer_frames, ch, current_gain, env_peak);
+                } else {
+                    render_frames_i16((int16_t *)pPrime, buffer_frames, ch, current_gain, env_peak);
+                }
+                IAudioRenderClient_ReleaseBuffer(pRender, buffer_frames, 0);
+                audio_maybe_wake_decoder_ring();
+            }
+
+            hr = IAudioClient_Start(pClient);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr)) {
+                result = 2;
+                break;
+            }
+            client_running = 1;
+            silent_frames = 0;
+        }
+
         if (use_event && hEvent) {
-            WaitForSingleObject(hEvent, 100);
+            HANDLE waits[2] = { hEvent, g_audio.shutdown_ev };
+            WaitForMultipleObjects(2, waits, FALSE, 100);
         } else {
-            Sleep(10);
+            WaitForSingleObject(g_audio.shutdown_ev, 10);
         }
         if (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) != 0) {
             break;
@@ -3099,9 +4561,30 @@ static int run_wasapi_render_loop(float *current_gain, float *env_peak, int *sig
             render_frames_i16((int16_t *)pData, avail, ch, current_gain, env_peak);
         }
         IAudioRenderClient_ReleaseBuffer(pRender, avail, 0);
+        audio_maybe_wake_decoder_ring();
+
+        int playing_now = __atomic_load_n(&g_audio.playing, __ATOMIC_RELAXED) != 0;
+        int buffering_now = __atomic_load_n(&g_audio.buffering, __ATOMIC_RELAXED) != 0;
+        if (!playing_now && !buffering_now && *current_gain < 0.0002f) {
+            silent_frames += avail;
+            if (silent_frames >= silence_stop_frames) {
+                *env_peak = 0.0f;
+                __atomic_store_n(&g_audio.peak_bits, 0, __ATOMIC_RELAXED);
+                IAudioClient_Stop(pClient);
+                client_running = 0;
+                silent_frames = 0;
+            }
+        } else {
+            silent_frames = 0;
+        }
     }
 
-    IAudioClient_Stop(pClient);
+    if (client_running) {
+        IAudioClient_Stop(pClient);
+    }
+    AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+    __atomic_store_n(&g_audio.render_paused, 1, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
 
 cleanup:
     if (hEvent) CloseHandle(hEvent);
@@ -3147,17 +4630,73 @@ static int run_waveout_render_loop(float *current_gain, float *env_peak, int *si
         hdrs[i].lpData = (LPSTR)pcm_bufs[i];
         hdrs[i].dwBufferLength = BUF_FRAMES * 2 * sizeof(int16_t);
         waveOutPrepareHeader(hWave, &hdrs[i], sizeof(WAVEHDR));
-        waveOutWrite(hWave, &hdrs[i], sizeof(WAVEHDR));
     }
 
+    int wave_running = 0;
+    uint32_t silent_frames = 0;
+    const uint32_t silence_stop_frames = (48000u * 150u) / 1000u;
+
     while (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) == 0) {
-        WaitForSingleObject(hEvt, 40);
+        if (!wave_running) {
+            AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+            __atomic_store_n(&g_audio.render_paused, 1, __ATOMIC_RELEASE);
+            ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+
+            while (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) == 0) {
+                if (__atomic_exchange_n(&g_audio.flush_ring, 0, __ATOMIC_ACQ_REL) != 0) {
+                    AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+                    ring_clear_consumer(&g_audio.ring);
+                    ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+                    audio_maybe_wake_decoder_ring();
+                }
+                if (__atomic_load_n(&g_audio.playing, __ATOMIC_ACQUIRE) != 0) {
+                    break;
+                }
+                HANDLE waits[2] = { g_audio.render_wake_ev, g_audio.shutdown_ev };
+                WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            }
+            if (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) != 0) break;
+
+            AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+            __atomic_store_n(&g_audio.render_paused, 0, __ATOMIC_RELEASE);
+            ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+
+            for (int i = 0; i < NUM_BUFS; i++) {
+                render_frames_i16(pcm_bufs[i], BUF_FRAMES, 2, current_gain, env_peak);
+                waveOutWrite(hWave, &hdrs[i], sizeof(WAVEHDR));
+            }
+            audio_maybe_wake_decoder_ring();
+            wave_running = 1;
+            silent_frames = 0;
+        }
+
+        HANDLE waits[2] = { hEvt, g_audio.shutdown_ev };
+        WaitForMultipleObjects(2, waits, FALSE, 40);
         if (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) != 0) break;
 
+        uint32_t wrote_frames = 0;
         for (int i = 0; i < NUM_BUFS; i++) {
             if (hdrs[i].dwFlags & WHDR_DONE) {
                 render_frames_i16(pcm_bufs[i], BUF_FRAMES, 2, current_gain, env_peak);
                 waveOutWrite(hWave, &hdrs[i], sizeof(WAVEHDR));
+                wrote_frames += BUF_FRAMES;
+            }
+        }
+        if (wrote_frames > 0) {
+            audio_maybe_wake_decoder_ring();
+            int playing_now = __atomic_load_n(&g_audio.playing, __ATOMIC_RELAXED) != 0;
+            int buffering_now = __atomic_load_n(&g_audio.buffering, __ATOMIC_RELAXED) != 0;
+            if (!playing_now && !buffering_now && *current_gain < 0.0002f) {
+                silent_frames += wrote_frames;
+                if (silent_frames >= silence_stop_frames) {
+                    *env_peak = 0.0f;
+                    __atomic_store_n(&g_audio.peak_bits, 0, __ATOMIC_RELAXED);
+                    waveOutReset(hWave);
+                    wave_running = 0;
+                    silent_frames = 0;
+                }
+            } else {
+                silent_frames = 0;
             }
         }
     }
@@ -3199,15 +4738,27 @@ static DWORD WINAPI audio_render_thread_proc(LPVOID param) {
             break;
         }
 
-        // Headless fallback (no audio device on host): virtual 48kHz pacing
+        // Headless fallback (no audio device on host): virtual 48kHz pacing with idle auto-pause
         __atomic_store_n(&g_audio.output_sample_rate, 48000, __ATOMIC_RELEASE);
         if (!signaled_ready) {
             signaled_ready = 1;
             SetEvent(g_audio.render_ready_event);
         }
         while (__atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) == 0) {
+            if (__atomic_load_n(&g_audio.playing, __ATOMIC_RELAXED) == 0 && current_gain < 0.0002f) {
+                AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+                __atomic_store_n(&g_audio.render_paused, 1, __ATOMIC_RELEASE);
+                ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+                HANDLE waits[2] = { g_audio.render_wake_ev, g_audio.shutdown_ev };
+                WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+                __atomic_store_n(&g_audio.render_paused, 0, __ATOMIC_RELEASE);
+                ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+                continue;
+            }
             render_frames_f32(NULL, 480, 2, &current_gain, &env_peak);
-            Sleep(10);
+            audio_maybe_wake_decoder_ring();
+            WaitForSingleObject(g_audio.shutdown_ev, 10);
         }
         break;
     }
@@ -3265,65 +4816,74 @@ static int resampler_process_pcm(
     size_t in_frames = total_samples / ch;
     if (in_frames == 0) return 0;
 
-    // H1: overflow-checked allocation & verify stereo_cap >= in_frames * 2 before writing
-    if (in_frames > (SIZE_MAX / 2 - 1024) / sizeof(float)) return 0;
-    size_t req_stereo = in_frames * 2;
-    if (req_stereo > rs->stereo_cap) {
-        size_t nc = req_stereo + 1024;
-        float *nb = (float *)realloc(rs->stereo_buf, nc * sizeof(float));
-        if (!nb) return 0;
-        rs->stereo_buf = nb;
-        rs->stereo_cap = nc;
-    }
-    if (!rs->stereo_buf || rs->stereo_cap < req_stereo) return 0;
-
-    if (is_float) {
-        const float *fraw = (const float *)raw_bytes;
-        if (ch == 2) {
-            memcpy(rs->stereo_buf, fraw, req_stereo * sizeof(float));
-        } else if (ch == 1) {
-            for (size_t f = 0; f < in_frames; f++) {
-                rs->stereo_buf[f * 2] = fraw[f];
-                rs->stereo_buf[f * 2 + 1] = fraw[f];
-            }
-        } else {
-            for (size_t f = 0; f < in_frames; f++) {
-                rs->stereo_buf[f * 2] = fraw[f * ch];
-                rs->stereo_buf[f * 2 + 1] = fraw[f * ch + 1];
-            }
-        }
+    // Fast zero-copy input path when already aligned stereo f32 and resampling is active
+    // (avoids redundant memcpy into rs->stereo_buf on the hot 48kHz -> 44.1kHz Opus path!)
+    const float *in_stereo = NULL;
+    if (is_float && ch == 2 && dec_rate != out_sr && dec_rate > 0 && out_sr > 0 &&
+        (((uintptr_t)raw_bytes & 3u) == 0)) {
+        in_stereo = (const float *)raw_bytes;
     } else {
-        const int16_t *sraw = (const int16_t *)raw_bytes;
-        const float scale = 1.0f / 32768.0f;
-        if (ch == 2) {
-            for (size_t i = 0; i < req_stereo; i++) {
-                rs->stereo_buf[i] = (float)sraw[i] * scale;
-            }
-        } else if (ch == 1) {
-            for (size_t f = 0; f < in_frames; f++) {
-                float v = (float)sraw[f] * scale;
-                rs->stereo_buf[f * 2] = v;
-                rs->stereo_buf[f * 2 + 1] = v;
+        // H1: overflow-checked allocation & verify stereo_cap >= in_frames * 2 before writing
+        if (in_frames > (SIZE_MAX / 2 - 1024) / sizeof(float)) return 0;
+        size_t req_stereo = in_frames * 2;
+        if (req_stereo > rs->stereo_cap) {
+            size_t nc = req_stereo + 1024;
+            float *nb = (float *)realloc(rs->stereo_buf, nc * sizeof(float));
+            if (!nb) return 0;
+            rs->stereo_buf = nb;
+            rs->stereo_cap = nc;
+        }
+        if (!rs->stereo_buf || rs->stereo_cap < req_stereo) return 0;
+
+        if (is_float) {
+            const float *fraw = (const float *)raw_bytes;
+            if (ch == 2) {
+                memcpy(rs->stereo_buf, fraw, req_stereo * sizeof(float));
+            } else if (ch == 1) {
+                for (size_t f = 0; f < in_frames; f++) {
+                    rs->stereo_buf[f * 2] = fraw[f];
+                    rs->stereo_buf[f * 2 + 1] = fraw[f];
+                }
+            } else {
+                for (size_t f = 0; f < in_frames; f++) {
+                    rs->stereo_buf[f * 2] = fraw[f * ch];
+                    rs->stereo_buf[f * 2 + 1] = fraw[f * ch + 1];
+                }
             }
         } else {
-            for (size_t f = 0; f < in_frames; f++) {
-                rs->stereo_buf[f * 2] = (float)sraw[f * ch] * scale;
-                rs->stereo_buf[f * 2 + 1] = (float)sraw[f * ch + 1] * scale;
+            const int16_t *sraw = (const int16_t *)raw_bytes;
+            const float scale = 1.0f / 32768.0f;
+            if (ch == 2) {
+                for (size_t i = 0; i < req_stereo; i++) {
+                    rs->stereo_buf[i] = (float)sraw[i] * scale;
+                }
+            } else if (ch == 1) {
+                for (size_t f = 0; f < in_frames; f++) {
+                    float v = (float)sraw[f] * scale;
+                    rs->stereo_buf[f * 2] = v;
+                    rs->stereo_buf[f * 2 + 1] = v;
+                }
+            } else {
+                for (size_t f = 0; f < in_frames; f++) {
+                    rs->stereo_buf[f * 2] = (float)sraw[f * ch] * scale;
+                    rs->stereo_buf[f * 2 + 1] = (float)sraw[f * ch + 1] * scale;
+                }
             }
         }
-    }
 
-    if (dec_rate == out_sr || dec_rate == 0 || out_sr == 0) {
-        *out_ptr = rs->stereo_buf;
-        *out_len = req_stereo;
-        return 1;
+        if (dec_rate == out_sr || dec_rate == 0 || out_sr == 0) {
+            *out_ptr = rs->stereo_buf;
+            *out_len = req_stereo;
+            return 1;
+        }
+        in_stereo = rs->stereo_buf;
     }
 
     // M6: safe linear resampling with realloc failure guard & non-negative phase clamp
     double ratio = (double)dec_rate / (double)out_sr;
     if (!isfinite(ratio) || ratio <= 0.0) {
-        *out_ptr = rs->stereo_buf;
-        *out_len = req_stereo;
+        *out_ptr = in_stereo;
+        *out_len = in_frames * 2;
         return 1;
     }
     double est_d = ((double)in_frames / ratio) + 16.0;
@@ -3346,28 +4906,43 @@ static int resampler_process_pcm(
         return 0;
     }
 
-    if (!isfinite(rs->phase) || rs->phase < 0.0) {
-        rs->phase = 0.0;
+    double phase = rs->phase;
+    if (!isfinite(phase) || phase < 0.0) {
+        phase = 0.0;
     }
+    float * __restrict dst = rs->resampled_buf;
+    const float * __restrict src = in_stereo;
+    const size_t max_out = rs->resampled_cap;
+    const double d_frames = (double)in_frames;
+    const float prev_l = rs->prev_l;
+    const float prev_r = rs->prev_r;
     size_t out_n = 0;
-    while (rs->phase < (double)in_frames && (out_n + 2) <= rs->resampled_cap) {
-        size_t idx = (size_t)rs->phase;
-        if (idx >= in_frames) break;
-        float frac = (float)(rs->phase - (double)idx);
-        float l0 = (idx == 0) ? rs->prev_l : rs->stereo_buf[(idx - 1) * 2];
-        float r0 = (idx == 0) ? rs->prev_r : rs->stereo_buf[(idx - 1) * 2 + 1];
-        float l1 = rs->stereo_buf[idx * 2];
-        float r1 = rs->stereo_buf[idx * 2 + 1];
-        rs->resampled_buf[out_n++] = l0 + (l1 - l0) * frac;
-        rs->resampled_buf[out_n++] = r0 + (r1 - r0) * frac;
-        rs->phase += ratio;
+
+    // Handle boundary sample (idx == 0) once outside the hot inner loop
+    while (phase < 1.0 && phase < d_frames && (out_n + 2) <= max_out) {
+        float frac = (float)phase;
+        dst[out_n]     = prev_l + (src[0] - prev_l) * frac;
+        dst[out_n + 1] = prev_r + (src[1] - prev_r) * frac;
+        out_n += 2;
+        phase += ratio;
     }
-    rs->prev_l = rs->stereo_buf[(in_frames - 1) * 2];
-    rs->prev_r = rs->stereo_buf[(in_frames - 1) * 2 + 1];
-    rs->phase -= (double)in_frames;
-    if (rs->phase < 0.0) {
-        rs->phase = 0.0;
+    // Hot branch-free, alias-free inner resampling loop
+    while (phase < d_frames && (out_n + 2) <= max_out) {
+        size_t idx = (size_t)phase;
+        float frac = (float)(phase - (double)idx);
+        const size_t i0 = (idx - 1u) * 2u;
+        const size_t i1 = idx * 2u;
+        float l0 = src[i0];
+        float r0 = src[i0 + 1u];
+        dst[out_n]     = l0 + (src[i1] - l0) * frac;
+        dst[out_n + 1] = r0 + (src[i1 + 1u] - r0) * frac;
+        out_n += 2;
+        phase += ratio;
     }
+    rs->prev_l = src[(in_frames - 1) * 2];
+    rs->prev_r = src[(in_frames - 1) * 2 + 1];
+    phase -= d_frames;
+    rs->phase = (phase < 0.0) ? 0.0 : phase;
 
     *out_ptr = rs->resampled_buf;
     *out_len = out_n;
@@ -3375,9 +4950,29 @@ static int resampler_process_pcm(
 }
 
 static void flush_ring_and_wait(const TrackCancel *cancel_ref) {
+    // Fast 0ms clear when render thread is already paused/stopped!
+    AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+    if (__atomic_load_n(&g_audio.render_paused, __ATOMIC_ACQUIRE) != 0) {
+        ring_clear_consumer(&g_audio.ring);
+        __atomic_store_n(&g_audio.flush_ring, 0, __ATOMIC_SEQ_CST);
+        ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+        return;
+    }
+    ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+
     __atomic_store_n(&g_audio.flush_ring, 1, __ATOMIC_SEQ_CST);
     ULONGLONG deadline = GetTickCount64() + 60;
     while (__atomic_load_n(&g_audio.flush_ring, __ATOMIC_ACQUIRE) != 0) {
+        if (__atomic_load_n(&g_audio.render_paused, __ATOMIC_ACQUIRE) != 0) {
+            AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
+            if (__atomic_load_n(&g_audio.render_paused, __ATOMIC_ACQUIRE) != 0) {
+                ring_clear_consumer(&g_audio.ring);
+                __atomic_store_n(&g_audio.flush_ring, 0, __ATOMIC_SEQ_CST);
+                ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+                return;
+            }
+            ReleaseSRWLockExclusive(&g_audio.ring_reset_lock);
+        }
         if (track_cancel_is_set(cancel_ref) ||
             __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0 ||
             GetTickCount64() >= deadline) {
@@ -3386,6 +4981,307 @@ static void flush_ring_and_wait(const TrackCancel *cancel_ref) {
         }
         Sleep(1);
     }
+}
+
+// ============================================================================
+// Direct WebM/EBML + MSOpusDecoder MFT Track Decoder Loop (6-8x Faster!)
+// ============================================================================
+
+static int webm_apply_seek(
+    WebmDemux *dm,
+    OpusMftDecoder *dec,
+    ResamplerState *rs,
+    const TrackCancel *cancel_ref,
+    uint32_t out_sr,
+    double seek_secs,
+    int *started_output,
+    int *need_anchor_ts,
+    uint64_t *discard_until_ms,
+    int *preroll_budget,
+    int after_eos
+) {
+    double target = audio_clamp_secs(seek_secs);
+    if (!webm_seek_secs(dm, target)) {
+        return 0;
+    }
+    IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
+    if (after_eos) {
+        IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    }
+    resampler_reset(rs);
+    audio_set_buffering(1);
+    flush_ring_and_wait(cancel_ref);
+    *started_output = 0;
+    *need_anchor_ts = 1;
+    uint64_t target_ms = (uint64_t)(target * 1000.0);
+    uint64_t dur_ms = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+    if (dur_ms > 0 && target_ms > dur_ms) {
+        target_ms = dur_ms;
+    }
+    *discard_until_ms = target_ms;
+    *preroll_budget = 6;
+    uint64_t target_frames = (uint64_t)(target * (double)out_sr);
+    __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.position_ms, target_ms, __ATOMIC_SEQ_CST);
+    audio_signal_render_wake();
+    return 1;
+}
+
+static AudioCmd *decode_track_webm_opus(
+    AudioCmd *load_cmd,
+    ChunkedStream *cs,
+    WebmDemux *dm,
+    OpusMftDecoder *dec,
+    TrackCancel *cancel_ref
+) {
+    uint64_t generation = load_cmd->generation;
+    uint32_t out_sr = __atomic_load_n(&g_audio.output_sample_rate, __ATOMIC_ACQUIRE);
+    if (out_sr == 0) out_sr = 48000;
+
+    double dur_s = audio_clamp_secs(webm_duration_secs(dm));
+    if (load_cmd->duration_secs <= 0.0 && dur_s > 0.0) {
+        __atomic_store_n(&g_audio.duration_ms, (uint64_t)(dur_s * 1000.0), __ATOMIC_SEQ_CST);
+    }
+
+    {
+        uint32_t bitrate = load_cmd->bitrate;
+        if (bitrate == 0) {
+            double d = load_cmd->duration_secs > 0.0 ? load_cmd->duration_secs : dur_s;
+            if (d > 0.5 && cs->total_len > 0) {
+                bitrate = (uint32_t)(((double)cs->total_len * 8.0) / d);
+            }
+        }
+        uint32_t kbps = bitrate / 1000u;
+        uint32_t rate = dec->dec_rate ? dec->dec_rate : (dm->sample_rate ? dm->sample_rate : 48000u);
+        char label[128];
+        snprintf(label, sizeof(label), "OPUS \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %ukHz", kbps, rate / 1000u);
+        audio_set_codec_label(label);
+    }
+
+    flush_ring_and_wait(cancel_ref);
+    __atomic_store_n(&g_audio.played_frames_at_output, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
+
+    size_t prebuffer_samples = ((size_t)out_sr * 2u) / 25u; // 40ms prebuffer
+    int started_output = 0;
+    int need_anchor_ts = 0;
+    uint64_t discard_until_ms = 0;
+    int preroll_budget = 0;
+
+    ResamplerState rs;
+    memset(&rs, 0, sizeof(rs));
+
+    AudioCmd *next_cmd = NULL;
+
+    for (;;) {
+        AudioCmd *cmd = cmd_queue_try_pop();
+        if (cmd) {
+            if (cmd->kind == AUDIO_CMD_SEEK) {
+                double target = cmd->seek_secs;
+                audio_cmd_free(cmd);
+                webm_apply_seek(dm, dec, &rs, cancel_ref, out_sr, target, &started_output, &need_anchor_ts, &discard_until_ms, &preroll_budget, 0);
+                continue;
+            } else {
+                next_cmd = cmd;
+                break;
+            }
+        }
+
+        if (track_cancel_is_set(cancel_ref) ||
+            __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0 ||
+            generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED)) {
+            break;
+        }
+
+        const uint8_t *pkt = NULL;
+        uint32_t pkt_len = 0;
+        uint64_t pts_ms = 0;
+        uint64_t pts_100ns = 0;
+        int pr = webm_next_packet(dm, &pkt, &pkt_len, &pts_ms, &pts_100ns);
+        int is_eof = (pr == 0);
+        if (pr < 0) {
+            break;
+        }
+
+        if (is_eof) {
+            IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_COMMAND_DRAIN, 0);
+        } else if (pkt && pkt_len > 0) {
+            HRESULT hr = opus_mft_process_input(dec, pkt, pkt_len, (LONGLONG)pts_100ns, 200000LL);
+            if (FAILED(hr) && hr != MF_E_NOTACCEPTING) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+
+        int sought_during_drain = 0;
+        for (;;) {
+            IMFSample *pOut = NULL;
+            int owns_release = 0;
+            HRESULT hr = opus_mft_pull_output(dec, &pOut, &owns_release);
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr) || !pOut) {
+                break;
+            }
+
+            // Fast zero-alloc lock directly on reusable dec->out_buf when MFT uses our buffer
+            IMFMediaBuffer *pBuf = NULL;
+            int release_buf = 0;
+            if (!owns_release && dec->out_buf) {
+                pBuf = dec->out_buf;
+            } else if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(pOut, &pBuf)) && pBuf) {
+                release_buf = 1;
+            }
+
+            if (pBuf) {
+                BYTE *pRaw = NULL;
+                DWORD cbCur = 0;
+                if (SUCCEEDED(IMFMediaBuffer_Lock(pBuf, &pRaw, NULL, &cbCur))) {
+                    // Skip SeekPreRoll warm-up frames before target timestamp
+                    if (!is_eof && preroll_budget > 0 && pts_ms + 10ULL < discard_until_ms) {
+                        preroll_budget--;
+                        IMFMediaBuffer_Unlock(pBuf);
+                        if (release_buf) IMFMediaBuffer_Release(pBuf);
+                        if (owns_release) IMFSample_Release(pOut);
+                        continue;
+                    }
+                    preroll_budget = 0;
+
+                    const float *to_push = NULL;
+                    size_t to_push_len = 0;
+                    int ok_pcm = resampler_process_pcm(
+                        &rs,
+                        pRaw,
+                        cbCur,
+                        dec->output_is_float,
+                        dec->dec_ch,
+                        dec->dec_rate,
+                        out_sr,
+                        &to_push,
+                        &to_push_len
+                    );
+                    IMFMediaBuffer_Unlock(pBuf);
+                    if (release_buf) IMFMediaBuffer_Release(pBuf);
+                    if (owns_release) IMFSample_Release(pOut);
+
+                    if (!ok_pcm || !to_push || to_push_len == 0) {
+                        continue;
+                    }
+
+                    if (need_anchor_ts && !is_eof) {
+                        uint64_t dur_ms = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+                        uint64_t anchor_ms = (dur_ms > 0 && pts_ms > dur_ms) ? dur_ms : pts_ms;
+                        uint64_t anchor_frames = (anchor_ms / 1000ULL) * (uint64_t)out_sr
+                            + ((anchor_ms % 1000ULL) * (uint64_t)out_sr) / 1000ULL;
+                        __atomic_store_n(&g_audio.played_frames_at_output, anchor_frames, __ATOMIC_SEQ_CST);
+                        __atomic_store_n(&g_audio.position_ms, anchor_ms, __ATOMIC_SEQ_CST);
+                        need_anchor_ts = 0;
+                    }
+
+                    int did_seek = 0;
+                    size_t written = 0;
+                    while (written < to_push_len) {
+                        AudioCmd *c2 = cmd_queue_try_pop();
+                        if (c2) {
+                            if (c2->kind == AUDIO_CMD_SEEK) {
+                                double target = c2->seek_secs;
+                                audio_cmd_free(c2);
+                                if (webm_apply_seek(dm, dec, &rs, cancel_ref, out_sr, target, &started_output, &need_anchor_ts, &discard_until_ms, &preroll_budget, is_eof)) {
+                                    did_seek = 1;
+                                }
+                                break;
+                            } else {
+                                next_cmd = c2;
+                                goto done_webm;
+                            }
+                        }
+
+                        if (track_cancel_is_set(cancel_ref) ||
+                            __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0 ||
+                            generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED)) {
+                            goto done_webm;
+                        }
+
+                        size_t pushed = ring_push(&g_audio.ring, to_push + written, to_push_len - written);
+                        written += pushed;
+                        if (!started_output && ring_occupied(&g_audio.ring) >= prebuffer_samples) {
+                            started_output = 1;
+                            audio_set_buffering(0);
+                            audio_signal_render_wake();
+                        }
+                        if (written < to_push_len) {
+                            audio_wait_ring_space(cancel_ref, 500);
+                        }
+                    }
+                    if (did_seek) {
+                        sought_during_drain = 1;
+                        break;
+                    }
+                } else {
+                    if (release_buf) IMFMediaBuffer_Release(pBuf);
+                    if (owns_release) IMFSample_Release(pOut);
+                }
+            } else if (owns_release) {
+                IMFSample_Release(pOut);
+            }
+        }
+
+        if (sought_during_drain) {
+            continue;
+        }
+
+        if (is_eof) {
+            if (!started_output) {
+                audio_set_buffering(0);
+                audio_signal_render_wake();
+            }
+            int did_seek = 0;
+            while (ring_occupied(&g_audio.ring) > 256) {
+                AudioCmd *c2 = cmd_queue_try_pop();
+                if (c2) {
+                    if (c2->kind == AUDIO_CMD_SEEK) {
+                        double target = c2->seek_secs;
+                        audio_cmd_free(c2);
+                        if (webm_apply_seek(dm, dec, &rs, cancel_ref, out_sr, target, &started_output, &need_anchor_ts, &discard_until_ms, &preroll_budget, 1)) {
+                            did_seek = 1;
+                            break;
+                        }
+                        continue;
+                    } else {
+                        next_cmd = c2;
+                        goto done_webm;
+                    }
+                }
+                if (track_cancel_is_set(cancel_ref) ||
+                    __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0 ||
+                    generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED)) {
+                    goto done_webm;
+                }
+                HANDLE w[2] = { g_audio.ring_space_ev, g_audio.shutdown_ev };
+                if (g_audio.ring_space_ev && g_audio.shutdown_ev) {
+                    WaitForMultipleObjects(2, w, FALSE, 25);
+                } else {
+                    Sleep(15);
+                }
+            }
+            if (did_seek) {
+                continue;
+            }
+            AcquireSRWLockShared(&g_audio.cancel_lock);
+            if (!track_cancel_is_set(cancel_ref) &&
+                generation == __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
+                __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&g_audio.finished_generation, generation, __ATOMIC_SEQ_CST);
+                ytm_os_wake_ui();
+            }
+            ReleaseSRWLockShared(&g_audio.cancel_lock);
+            break;
+        }
+    }
+
+done_webm:
+    resampler_free(&rs);
+    return next_cmd;
 }
 
 // ============================================================================
@@ -3411,7 +5307,7 @@ static int fmp4_apply_seek(
         IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     }
     resampler_reset(rs);
-    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
+    audio_set_buffering(1);
     flush_ring_and_wait(cancel_ref);
     *started_output = 0;
     uint64_t target_frames = (uint64_t)(target * (double)out_sr);
@@ -3422,6 +5318,7 @@ static int fmp4_apply_seek(
     }
     __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, target_ms, __ATOMIC_SEQ_CST);
+    audio_signal_render_wake();
     return 1;
 }
 
@@ -3435,6 +5332,15 @@ static AudioCmd *decode_track_fmp4_aac(
     uint32_t out_sr = __atomic_load_n(&g_audio.output_sample_rate, __ATOMIC_ACQUIRE);
     if (out_sr == 0) out_sr = 48000;
 
+    if (FAILED(ensure_mf_started())) {
+        if (!track_cancel_is_set(cancel_ref)) {
+            audio_set_error("Media Foundation MFStartup failed");
+            audio_set_buffering(0);
+            __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
+        }
+        return NULL;
+    }
+
     AacMftDecoder dec;
     HRESULT hr = aac_mft_init(&dec, dm);
     if (FAILED(hr)) {
@@ -3442,7 +5348,7 @@ static AudioCmd *decode_track_fmp4_aac(
             char msg[160];
             snprintf(msg, sizeof(msg), "AAC MFT decoder init failed (0x%08lX)", (unsigned long)hr);
             audio_set_error(msg);
-            __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_SEQ_CST);
+            audio_set_buffering(0);
             __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
         }
         return NULL;
@@ -3594,10 +5500,11 @@ static AudioCmd *decode_track_fmp4_aac(
                         written += pushed;
                         if (!started_output && ring_occupied(&g_audio.ring) >= prebuffer_samples) {
                             started_output = 1;
-                            __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_RELEASE);
+                            audio_set_buffering(0);
+                            audio_signal_render_wake();
                         }
                         if (written < to_push_len) {
-                            Sleep(20);
+                            audio_wait_ring_space(cancel_ref, 500);
                         }
                     }
                     if (did_seek) {
@@ -3619,7 +5526,8 @@ static AudioCmd *decode_track_fmp4_aac(
 
         if (is_eof) {
             if (!started_output) {
-                __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_RELEASE);
+                audio_set_buffering(0);
+                audio_signal_render_wake();
             }
             int did_seek = 0;
             while (ring_occupied(&g_audio.ring) > 256) {
@@ -3643,7 +5551,12 @@ static AudioCmd *decode_track_fmp4_aac(
                     generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED)) {
                     goto done_fmp4;
                 }
-                Sleep(15);
+                if (g_audio.ring_space_ev && g_audio.shutdown_ev) {
+                    HANDLE w[2] = { g_audio.ring_space_ev, g_audio.shutdown_ev };
+                    WaitForMultipleObjects(2, w, FALSE, 25);
+                } else {
+                    Sleep(15);
+                }
             }
             if (did_seek) {
                 continue;
@@ -3653,6 +5566,7 @@ static AudioCmd *decode_track_fmp4_aac(
                 generation == __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
                 __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_audio.finished_generation, generation, __ATOMIC_SEQ_CST);
+                ytm_os_wake_ui();
             }
             ReleaseSRWLockShared(&g_audio.cancel_lock);
             break;
@@ -3719,6 +5633,11 @@ static int hint_is_m4a(const char *hint) {
     return _stricmp(hint, "m4a") == 0 || _stricmp(hint, "mp4") == 0 || _stricmp(hint, "aac") == 0;
 }
 
+static int hint_is_webm(const char *hint) {
+    if (!hint) return 0;
+    return _stricmp(hint, "webm") == 0 || _stricmp(hint, "opus") == 0 || _stricmp(hint, "mkv") == 0;
+}
+
 static int mf_reader_apply_seek(
     IMFSourceReader *pReader,
     ResamplerState *rs,
@@ -3739,7 +5658,7 @@ static int mf_reader_apply_seek(
         return 0;
     }
     resampler_reset(rs);
-    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
+    audio_set_buffering(1);
     flush_ring_and_wait(cancel_ref);
     *started_output = 0;
     *need_anchor_ts = 1;
@@ -3751,11 +5670,27 @@ static int mf_reader_apply_seek(
     }
     __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, target_ms, __ATOMIC_SEQ_CST);
+    audio_signal_render_wake();
     return 1;
 }
 
 static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
     uint64_t generation = load_cmd->generation;
+
+    // Ensure render thread finished discovering the WASAPI mix sample rate (0ms once initialized)
+    if (g_audio.render_ready_event) {
+        HANDLE w[2] = { g_audio.render_ready_event, g_audio.shutdown_ev };
+        if (g_audio.shutdown_ev) {
+            WaitForMultipleObjects(2, w, FALSE, 2000);
+        } else {
+            WaitForSingleObject(g_audio.render_ready_event, 2000);
+        }
+    }
+    if (track_cancel_is_set(cancel_ref) ||
+        __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_ACQUIRE) != 0) {
+        return NULL;
+    }
+
     uint32_t out_sr = __atomic_load_n(&g_audio.output_sample_rate, __ATOMIC_ACQUIRE);
     if (out_sr == 0) out_sr = 48000;
 
@@ -3773,10 +5708,35 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
             char msg[320];
             snprintf(msg, sizeof(msg), "Stream open error: %s", err_buf);
             audio_set_error(msg);
-            __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_SEQ_CST);
+            audio_set_buffering(0);
             __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
         }
         return NULL;
+    }
+
+    // P0 #1: Direct EBML/WebM demuxer + Direct CLSID_MSOpusDecoder MFT (zero IMFSourceReader / RTWorkQ!)
+    {
+        int try_webm = hint_is_webm(load_cmd->codec_hint);
+        if (!try_webm && cs->chunks && cs->chunks[0] && cs->chunk_lens[0] >= 4) {
+            if (cs->chunks[0][0] == 0x1Au && cs->chunks[0][1] == 0x45u &&
+                cs->chunks[0][2] == 0xDFu && cs->chunks[0][3] == 0xA3u) {
+                try_webm = 1;
+            }
+        }
+        if (try_webm) {
+            WebmDemux wdm;
+            if (webm_open(cs, &wdm)) {
+                OpusMftDecoder odec;
+                if (SUCCEEDED(opus_mft_init(&odec, &wdm))) {
+                    AudioCmd *next_cmd = decode_track_webm_opus(load_cmd, cs, &wdm, &odec, cancel_ref);
+                    opus_mft_close(&odec);
+                    webm_close(&wdm);
+                    chunked_stream_release(cs);
+                    return next_cmd;
+                }
+                webm_close(&wdm);
+            }
+        }
     }
 
     // BUG 3: Prefer self-contained DASH fMP4 demuxer + MF AAC MFT for fragmented MP4/AAC streams
@@ -3790,12 +5750,23 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
         }
     }
 
+    // Lazy MFStartup ONLY for non-Opus / non-fMP4 IMFSourceReader fallback
+    if (FAILED(ensure_mf_started())) {
+        chunked_stream_release(cs);
+        if (!track_cancel_is_set(cancel_ref)) {
+            audio_set_error("Media Foundation MFStartup failed");
+            audio_set_buffering(0);
+            __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
+        }
+        return NULL;
+    }
+
     IMFByteStream *pByteStream = ytm_byte_stream_create(cs, load_cmd->codec_hint);
     if (!pByteStream) {
         chunked_stream_release(cs);
         if (!track_cancel_is_set(cancel_ref)) {
             audio_set_error("Failed to create IMFByteStream");
-            __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_SEQ_CST);
+            audio_set_buffering(0);
             __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
         }
         return NULL;
@@ -3965,7 +5936,8 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             if (pSample) IMFSample_Release(pSample);
             if (!started_output) {
-                __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_RELEASE);
+                audio_set_buffering(0);
+                audio_signal_render_wake();
             }
             int did_seek = 0;
             while (ring_occupied(&g_audio.ring) > 256) {
@@ -3989,7 +5961,12 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
                     generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED)) {
                     goto done_track;
                 }
-                Sleep(15);
+                if (g_audio.ring_space_ev && g_audio.shutdown_ev) {
+                    HANDLE w[2] = { g_audio.ring_space_ev, g_audio.shutdown_ev };
+                    WaitForMultipleObjects(2, w, FALSE, 25);
+                } else {
+                    Sleep(15);
+                }
             }
             if (did_seek) {
                 continue;
@@ -3999,6 +5976,7 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
                 generation == __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
                 __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_audio.finished_generation, generation, __ATOMIC_SEQ_CST);
+                ytm_os_wake_ui();
             }
             ReleaseSRWLockShared(&g_audio.cancel_lock);
             break;
@@ -4075,10 +6053,11 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
             written += pushed;
             if (!started_output && ring_occupied(&g_audio.ring) >= prebuffer_samples) {
                 started_output = 1;
-                __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_RELEASE);
+                audio_set_buffering(0);
+                audio_signal_render_wake();
             }
             if (written < to_push_len) {
-                Sleep(20);
+                audio_wait_ring_space(cancel_ref, 500);
             }
         }
     }
@@ -4192,12 +6171,8 @@ int32_t ytm_audio_init(void) {
         return 0;
     }
 
-    if (FAILED(ensure_mf_started())) {
-        audio_set_error("Media Foundation MFStartup failed");
-        ReleaseSRWLockExclusive(&g_audio.init_lock);
-        return -1;
-    }
-
+    // Do NOT call MFStartup eagerly here: direct WebM+Opus playback uses CLSID_MSOpusDecoder
+    // without MFStartup/RTWorkQ, and AAC/fallback paths start MF lazily on demand!
     g_audio.ring.data = (float *)calloc(YTM_RING_CAP, sizeof(float));
     if (!g_audio.ring.data) {
         audio_set_error("Out of memory allocating audio ring buffer");
@@ -4217,9 +6192,12 @@ int32_t ytm_audio_init(void) {
     __atomic_store_n(&g_audio.duration_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.track_generation, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.finished_generation, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.meta_gen, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.played_frames_at_output, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.output_sample_rate, 48000, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.shutdown_flag, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.render_paused, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.decoder_waiting_ring, 0, __ATOMIC_SEQ_CST);
 
     InitializeCriticalSection(&g_audio.cmd_cs);
     InitializeConditionVariable(&g_audio.cmd_cv);
@@ -4228,10 +6206,16 @@ int32_t ytm_audio_init(void) {
     g_audio.current_cancel = track_cancel_new();
 
     g_audio.render_ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_audio.render_wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_audio.shutdown_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_audio.ring_space_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+
     g_audio.render_thread = CreateThread(NULL, 0, audio_render_thread_proc, NULL, 0, NULL);
     if (!g_audio.render_thread) {
-        CloseHandle(g_audio.render_ready_event);
-        g_audio.render_ready_event = NULL;
+        if (g_audio.render_ready_event) { CloseHandle(g_audio.render_ready_event); g_audio.render_ready_event = NULL; }
+        if (g_audio.render_wake_ev) { CloseHandle(g_audio.render_wake_ev); g_audio.render_wake_ev = NULL; }
+        if (g_audio.shutdown_ev) { CloseHandle(g_audio.shutdown_ev); g_audio.shutdown_ev = NULL; }
+        if (g_audio.ring_space_ev) { CloseHandle(g_audio.ring_space_ev); g_audio.ring_space_ev = NULL; }
         free(g_audio.ring.data);
         g_audio.ring.data = NULL;
         DeleteCriticalSection(&g_audio.cmd_cs);
@@ -4242,16 +6226,20 @@ int32_t ytm_audio_init(void) {
         return -3;
     }
 
-    WaitForSingleObject(g_audio.render_ready_event, 2000);
-
+    // Async startup: do NOT block the main UI thread waiting 55ms for WASAPI open/init!
+    // decode_track awaits render_ready_event right before decoding (0ms once WASAPI is ready).
     g_audio.decoder_thread = CreateThread(NULL, 0, audio_decoder_thread_proc, NULL, 0, NULL);
     if (!g_audio.decoder_thread) {
         __atomic_store_n(&g_audio.shutdown_flag, 1, __ATOMIC_SEQ_CST);
+        if (g_audio.shutdown_ev) SetEvent(g_audio.shutdown_ev);
+        if (g_audio.render_wake_ev) SetEvent(g_audio.render_wake_ev);
         DWORD ren_wait = WaitForSingleObject(g_audio.render_thread, 3000);
         CloseHandle(g_audio.render_thread);
         g_audio.render_thread = NULL;
-        CloseHandle(g_audio.render_ready_event);
-        g_audio.render_ready_event = NULL;
+        if (g_audio.render_ready_event) { CloseHandle(g_audio.render_ready_event); g_audio.render_ready_event = NULL; }
+        if (g_audio.render_wake_ev) { CloseHandle(g_audio.render_wake_ev); g_audio.render_wake_ev = NULL; }
+        if (g_audio.shutdown_ev) { CloseHandle(g_audio.shutdown_ev); g_audio.shutdown_ev = NULL; }
+        if (g_audio.ring_space_ev) { CloseHandle(g_audio.ring_space_ev); g_audio.ring_space_ev = NULL; }
         if (ren_wait == WAIT_OBJECT_0) {
             free(g_audio.ring.data);
             g_audio.ring.data = NULL;
@@ -4282,6 +6270,11 @@ void ytm_audio_shutdown(void) {
     __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_SEQ_CST);
 
+    // Signal shutdown & wake events IMMEDIATELY so both threads exit in <1ms!
+    if (g_audio.shutdown_ev) SetEvent(g_audio.shutdown_ev);
+    if (g_audio.render_wake_ev) SetEvent(g_audio.render_wake_ev);
+    if (g_audio.ring_space_ev) SetEvent(g_audio.ring_space_ev);
+
     // Abort all in-flight WinHTTP requests immediately so decoder_thread unblocks right away
     AcquireSRWLockExclusive(&g_audio.cancel_lock);
     track_cancel_set(g_audio.current_cancel);
@@ -4310,9 +6303,11 @@ void ytm_audio_shutdown(void) {
         CloseHandle(g_audio.render_thread);
         g_audio.render_thread = NULL;
     }
-    if (g_audio.render_ready_event) {
-        CloseHandle(g_audio.render_ready_event);
-        g_audio.render_ready_event = NULL;
+    if (dec_wait == WAIT_OBJECT_0 && ren_wait == WAIT_OBJECT_0) {
+        if (g_audio.render_ready_event) { CloseHandle(g_audio.render_ready_event); g_audio.render_ready_event = NULL; }
+        if (g_audio.render_wake_ev) { CloseHandle(g_audio.render_wake_ev); g_audio.render_wake_ev = NULL; }
+        if (g_audio.shutdown_ev) { CloseHandle(g_audio.shutdown_ev); g_audio.shutdown_ev = NULL; }
+        if (g_audio.ring_space_ev) { CloseHandle(g_audio.ring_space_ev); g_audio.ring_space_ev = NULL; }
     }
 
     // H2: Only destroy cmd_cs & free ring buffer if both worker threads cleanly exited
@@ -4396,11 +6391,15 @@ uint64_t ytm_audio_load(
     __atomic_store_n(&g_audio.flush_ring, 1, __ATOMIC_SEQ_CST);
 
     cmd_queue_push(cmd);
+    audio_signal_render_wake();
+    ytm_os_wake_ui();
     return gen;
 }
 
 void ytm_audio_play(void) {
     __atomic_store_n(&g_audio.playing, 1, __ATOMIC_SEQ_CST);
+    audio_signal_render_wake();
+    if (g_audio.ring_space_ev) SetEvent(g_audio.ring_space_ev);
 }
 
 void ytm_audio_pause(void) {
@@ -4413,7 +6412,7 @@ void ytm_audio_stop(void) {
     ReleaseSRWLockShared(&g_audio.cancel_lock);
 
     __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_SEQ_CST);
+    audio_set_buffering(0);
     __atomic_store_n(&g_audio.flush_ring, 1, __ATOMIC_SEQ_CST);
 
     if (audio_is_initialized()) {
@@ -4440,6 +6439,7 @@ void ytm_audio_seek(double secs) {
             cmd->seek_secs = secs;
             cmd_queue_push(cmd);
         }
+        audio_signal_render_wake();
     }
 }
 
@@ -4504,11 +6504,85 @@ int32_t ytm_audio_last_error(uint8_t *out, size_t out_len) {
     return (int32_t)n;
 }
 
+void ytm_audio_get_fast_state(uint64_t *out_u64, size_t u64_len, float *out_f32, size_t f32_len) {
+    if (out_u64 && u64_len >= 6) {
+        uint64_t playing = (__atomic_load_n(&g_audio.playing, __ATOMIC_RELAXED) != 0) ? 1ULL : 0ULL;
+        uint64_t buffering = (__atomic_load_n(&g_audio.buffering, __ATOMIC_RELAXED) != 0) ? 2ULL : 0ULL;
+        uint64_t pos = __atomic_load_n(&g_audio.position_ms, __ATOMIC_RELAXED);
+        uint64_t dur = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+        if (dur > 0 && pos > dur) {
+            pos = dur;
+        }
+        out_u64[0] = playing | buffering;
+        out_u64[1] = pos;
+        out_u64[2] = dur;
+        out_u64[3] = __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED);
+        out_u64[4] = __atomic_load_n(&g_audio.finished_generation, __ATOMIC_RELAXED);
+        out_u64[5] = __atomic_load_n(&g_audio.meta_gen, __ATOMIC_ACQUIRE);
+    }
+    if (out_f32 && f32_len >= 1) {
+        out_f32[0] = bits_to_f32(__atomic_load_n(&g_audio.peak_bits, __ATOMIC_RELAXED));
+    }
+}
+
 // ============================================================================
-// Live Integration Probe: ChunkedStream + Seek Read + fMP4 AAC / MF Decode
+// Live Integration Probe: ChunkedStream + Seek Read + WebM Opus / fMP4 AAC / MF
 // ============================================================================
 
+static int32_t probe_decode_webm_opus(WebmDemux *dm, OpusMftDecoder *dec) {
+    int64_t total_samples = 0;
+    int got_outputs = 0;
+
+    for (int iter = 0; iter < 32 && got_outputs < 10; iter++) {
+        const uint8_t *pkt = NULL;
+        uint32_t pkt_len = 0;
+        uint64_t pts_ms = 0, pts_100ns = 0;
+        int r = webm_next_packet(dm, &pkt, &pkt_len, &pts_ms, &pts_100ns);
+        if (r <= 0) break;
+        if (!pkt || pkt_len == 0) continue;
+
+        HRESULT hr = opus_mft_process_input(dec, pkt, pkt_len, (LONGLONG)pts_100ns, 200000LL);
+        if (FAILED(hr) && hr != MF_E_NOTACCEPTING) continue;
+
+        for (;;) {
+            IMFSample *pOut = NULL;
+            int owns_release = 0;
+            hr = opus_mft_pull_output(dec, &pOut, &owns_release);
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr) || !pOut) break;
+            IMFMediaBuffer *pBuf = NULL;
+            int release_buf = 0;
+            if (!owns_release && dec->out_buf) {
+                pBuf = dec->out_buf;
+            } else if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(pOut, &pBuf)) && pBuf) {
+                release_buf = 1;
+            }
+            if (pBuf) {
+                BYTE *pRaw = NULL;
+                DWORD cbCur = 0;
+                if (SUCCEEDED(IMFMediaBuffer_Lock(pBuf, &pRaw, NULL, &cbCur))) {
+                    size_t sample_sz = dec->output_is_float ? sizeof(float) : sizeof(int16_t);
+                    total_samples += (int64_t)(cbCur / sample_sz);
+                    got_outputs++;
+                    IMFMediaBuffer_Unlock(pBuf);
+                }
+                if (release_buf) IMFMediaBuffer_Release(pBuf);
+            }
+            if (owns_release) IMFSample_Release(pOut);
+        }
+    }
+
+    if (total_samples > 0) {
+        return (total_samples > INT32_MAX) ? INT32_MAX : (int32_t)total_samples;
+    }
+    audio_set_error("probe_decode: WebM Opus decoded 0 samples");
+    return -30;
+}
+
 static int32_t probe_decode_fmp4_aac(ChunkedStream *cs, Fmp4Demux *dm) {
+    if (FAILED(ensure_mf_started())) {
+        audio_set_error("probe_decode: MFStartup failed");
+        return -2;
+    }
     AacMftDecoder dec;
     HRESULT hr = aac_mft_init(&dec, dm);
     if (FAILED(hr)) {
@@ -4593,12 +6667,6 @@ int32_t ytm_audio_probe_decode(
     HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     int did_co_init = SUCCEEDED(co_hr);
 
-    if (FAILED(ensure_mf_started())) {
-        audio_set_error("probe_decode: MFStartup failed");
-        if (did_co_init) CoUninitialize();
-        return -2;
-    }
-
     char *c_url = dup_slice_cstr(url, url_len);
     char *c_ua = dup_slice_cstr(ua, ua_len);
     char *c_hint = dup_slice_cstr(codec_hint, hint_len);
@@ -4656,6 +6724,37 @@ int32_t ytm_audio_probe_decode(
         }
     }
 
+    // P0 #1: Direct EBML/WebM + MSOpusDecoder MFT probe (no MFStartup / IMFSourceReader!)
+    {
+        int try_webm = hint_is_webm(c_hint);
+        if (!try_webm && cs->chunks && cs->chunks[0] && cs->chunk_lens[0] >= 4) {
+            if (cs->chunks[0][0] == 0x1Au && cs->chunks[0][1] == 0x45u &&
+                cs->chunks[0][2] == 0xDFu && cs->chunks[0][3] == 0xA3u) {
+                try_webm = 1;
+            }
+        }
+        if (try_webm) {
+            WebmDemux wdm;
+            if (webm_open(cs, &wdm)) {
+                OpusMftDecoder odec;
+                if (SUCCEEDED(opus_mft_init(&odec, &wdm))) {
+                    int32_t ret = probe_decode_webm_opus(&wdm, &odec);
+                    opus_mft_close(&odec);
+                    webm_close(&wdm);
+                    track_cancel_set(cancel);
+                    chunked_stream_release(cs);
+                    free(c_url);
+                    free(c_ua);
+                    free(c_hint);
+                    track_cancel_release(cancel);
+                    if (did_co_init) CoUninitialize();
+                    return ret;
+                }
+                webm_close(&wdm);
+            }
+        }
+    }
+
     // BUG 3: Use fMP4 AAC demuxer + MF AAC MFT when probing fragmented DASH MP4
     if (hint_is_m4a(c_hint)) {
         Fmp4Demux dm;
@@ -4671,6 +6770,18 @@ int32_t ytm_audio_probe_decode(
             if (did_co_init) CoUninitialize();
             return ret;
         }
+    }
+
+    if (FAILED(ensure_mf_started())) {
+        audio_set_error("probe_decode: MFStartup failed");
+        track_cancel_set(cancel);
+        chunked_stream_release(cs);
+        free(c_url);
+        free(c_ua);
+        free(c_hint);
+        track_cancel_release(cancel);
+        if (did_co_init) CoUninitialize();
+        return -2;
     }
 
     IMFByteStream *pByteStream = ytm_byte_stream_create(cs, c_hint);

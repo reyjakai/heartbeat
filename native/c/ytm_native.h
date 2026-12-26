@@ -47,6 +47,16 @@ int32_t  ytm_spawn_auth_window(uint8_t *out_json, size_t out_len);
 int32_t  ytm_get_clipboard_text(uint8_t *out, size_t out_len);
 
 // ============================================================================
+// Hardware SIMD Image Decode & Downscale via WIC (ytm_wic.c)
+// ============================================================================
+int32_t  ytm_wic_decode_rgba(
+    const uint8_t *in_bytes, size_t in_len,
+    uint32_t max_dim,
+    uint32_t *out_wh, size_t wh_len,
+    uint8_t *out_rgba, size_t rgba_len
+);
+
+// ============================================================================
 // QuickJS Signature & n-Parameter Cipher (ytm_cipher.c)
 // ============================================================================
 int32_t  ytm_cipher_init(const uint8_t *patched_js, size_t js_len);
@@ -87,6 +97,10 @@ uint64_t ytm_audio_generation(void);
 uint64_t ytm_audio_finished_generation(void);
 int32_t  ytm_audio_codec_label(uint8_t *out, size_t out_len);
 int32_t  ytm_audio_last_error(uint8_t *out, size_t out_len);
+void     ytm_audio_get_fast_state(
+    uint64_t *out_u64, size_t u64_len,
+    float *out_f32, size_t f32_len
+);
 int32_t  ytm_audio_probe_decode(
     const uint8_t *url, size_t url_len,
     const uint8_t *ua, size_t ua_len,
@@ -121,6 +135,7 @@ void     ytm_os_smtc_update_metadata(
 void     ytm_os_smtc_update_playback(int32_t playing, double position_secs, double duration_secs);
 int32_t  ytm_os_poll_command(double *out_arg, size_t out_arg_len);
 int32_t  ytm_os_poll_wheel(int32_t *out_xy_delta, size_t len);
+void     ytm_os_wake_ui(void);
 
 // ============================================================================
 // Ephemeral WebView2 Google Sign-In Window (ytm_auth_webview.c)

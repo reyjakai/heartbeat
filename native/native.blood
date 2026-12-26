@@ -15,6 +15,9 @@ pub shareable extern service YtmSys {
     fn spawn_auth_window(mut out_json: [u8]) -> i32 = "ytm_spawn_auth_window"
     fn get_clipboard_text(mut out: [u8]) -> i32 = "ytm_get_clipboard_text"
 
+    // Hardware SIMD Image Decode & Downscale via WIC (ytm_wic.c)
+    fn wic_decode_rgba(in_bytes: [u8], max_dim: u32, mut out_wh: [u32], mut out_rgba: [u8]) -> i32 = "ytm_wic_decode_rgba"
+
     // QuickJS Signature & n-Parameter Cipher (ytm_cipher.c)
     fn cipher_init(patched_js: [u8]) -> i32 = "ytm_cipher_init"
     fn cipher_is_ready() -> i32 = "ytm_cipher_is_ready"
@@ -47,6 +50,7 @@ pub shareable extern service YtmSys {
     fn audio_finished_generation() -> u64 = "ytm_audio_finished_generation"
     fn audio_codec_label(mut out: [u8]) -> i32 = "ytm_audio_codec_label"
     fn audio_last_error(mut out: [u8]) -> i32 = "ytm_audio_last_error"
+    fn audio_get_fast_state(mut out_u64: [u64], mut out_f32: [f32]) = "ytm_audio_get_fast_state"
     fn audio_probe_decode(
         url: [u8],
         ua: [u8],
@@ -76,6 +80,7 @@ pub shareable extern service YtmSys {
     fn os_smtc_update_playback(playing: i32, position_secs: f64, duration_secs: f64) = "ytm_os_smtc_update_playback"
     fn os_poll_command(mut out_arg: [f64]) -> i32 = "ytm_os_poll_command"
     fn os_poll_wheel(mut out_xy_delta: [i32]) -> i32 = "ytm_os_poll_wheel"
+    fn os_wake_ui() = "ytm_os_wake_ui"
 
     // Ephemeral WebView2 Google Sign-In Window (ytm_auth_webview.c)
     fn auth_webview_run(profile_dir: [u8]) -> i32 = "ytm_auth_webview_run"
@@ -292,6 +297,42 @@ pub fn get_clipboard_text() -> Option<str> needs { YtmSys } {
     if s.is_empty() { .None } else { .Some(move s) }
 }
 
+pub fn wic_decode_rgba(bytes: [u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> needs { YtmSys } {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let wh = Vec.filled(2u64, 0u32)
+    let est_dim = if max_dim > 0u32 && max_dim <= 2048u32 { max_dim.to_u64() } else { 256u64 }
+    let raw_cap = est_dim * est_dim * 4u64
+    let cap = if raw_cap == 0u64 || raw_cap > 16_777_216u64 { 262_144u64 } else { raw_cap }
+    let buf = Vec.filled(cap, 0u8)
+    let n = YtmSys.wic_decode_rgba(bytes, max_dim, mut wh.items.slice_mut(0u64, 2u64), mut buf.items.slice_mut(0u64, cap))
+    if n < -1 {
+        let need = (-n).to_u64()
+        if need > cap && need <= 16_777_216u64 {
+            let buf2 = Vec.filled(need, 0u8)
+            let n2 = YtmSys.wic_decode_rgba(bytes, max_dim, mut wh.items.slice_mut(0u64, 2u64), mut buf2.items.slice_mut(0u64, need))
+            if n2 <= 0 {
+                return .None
+            }
+            let len2 = n2.to_u64()
+            if len2 == need {
+                return .Some((wh[0u64], wh[1u64], move buf2))
+            }
+            return .Some((wh[0u64], wh[1u64], copy_prefix_bytes(buf2.view_of(), n2)))
+        }
+        return .None
+    }
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    if len == cap {
+        return .Some((wh[0u64], wh[1u64], move buf))
+    }
+    .Some((wh[0u64], wh[1u64], copy_prefix_bytes(buf.view_of(), n)))
+}
+
 // ============================================================================
 // QuickJS Signature & n-Parameter Cipher Wrappers
 // ============================================================================
@@ -382,14 +423,25 @@ pub fn audio_set_muted(muted: bool) needs { YtmSys } {
     YtmSys.audio_set_muted(if muted { 1 } else { 0 })
 }
 
-pub fn audio_snapshot() -> AudioSnapshot needs { YtmSys } {
+pub fn audio_fast_state(mut out_u64: [u64], mut out_f32: [f32]) needs { YtmSys } {
+    YtmSys.audio_get_fast_state(mut out_u64, mut out_f32)
+}
+
+pub fn audio_codec_label() -> str needs { YtmSys } {
     let cbuf = Vec.filled(128u64, 0u8)
     let cn = YtmSys.audio_codec_label(mut cbuf.items.slice_mut(0u64, 128u64))
-    let codec = decode_utf8_prefix(cbuf.view_of(), cn)
+    decode_utf8_prefix(cbuf.view_of(), cn)
+}
 
+pub fn audio_last_error() -> str needs { YtmSys } {
     let ebuf = Vec.filled(512u64, 0u8)
     let en = YtmSys.audio_last_error(mut ebuf.items.slice_mut(0u64, 512u64))
-    let err = decode_utf8_prefix(ebuf.view_of(), en)
+    decode_utf8_prefix(ebuf.view_of(), en)
+}
+
+pub fn audio_snapshot() -> AudioSnapshot needs { YtmSys } {
+    let codec = audio_codec_label()
+    let err = audio_last_error()
 
     AudioSnapshot {
         playing: YtmSys.audio_is_playing() != 0
@@ -520,6 +572,10 @@ pub fn os_poll_wheel() -> Option<WheelEvent> needs { YtmSys } {
         })
     }
     .None
+}
+
+pub fn os_wake_ui() needs { YtmSys } {
+    YtmSys.os_wake_ui()
 }
 
 // ============================================================================

@@ -94,7 +94,7 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: AppState) {
         bg: .Some(c_border_subtle()),
     })
 
-    v.row("sidebar_wrap", ui.Box { w: .Fixed { pt: 225.0 }, h: .Fill }) { mut v =>
+    v.row_rev("sidebar_wrap", s.sidebar_rev, ui.Box { w: .Fixed { pt: 225.0 }, h: .Fill }) { mut v =>
         v.col("sidebar", ui.Box {
             w: .Fixed { pt: 224.0 },
             h: .Fill,
@@ -468,16 +468,19 @@ priv fn draw_shelves(
         return
     }
 
-    let current_vid: str = if s.current_track() is .Some(t) { t.video_id.clone() } else { "" }
+    let current_vid: str = if s.queue_index is .Some(ci) && ci < s.queue.len() {
+        s.queue[ci].video_id.clone()
+    } else {
+        ""
+    }
     let grid_cols: u64 = compute_grid_cols(mut v, s)
 
     v.col("shelves", ui.Box { w: .Fill, h: .Hug, gap: 28.0, pad: ui.Insets.all(24.0) }) { mut v =>
         for s_idx in 0u64..shelves.len() {
-            let shelf: ytm_core.Shelf = shelves[s_idx].clone()
             v.col_at("shelf", s_idx, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
                 // Shelf header
                 v.col("sh_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    if shelf.subtitle is .Some(sub) && !sub.is_empty() {
+                    if shelves[s_idx].subtitle is .Some(sub) && !sub.is_empty() {
                         let sub_st = v.style(ui.Style {
                             color: .Some(c_text_muted()),
                             font: f_small(),
@@ -488,12 +491,12 @@ priv fn draw_shelves(
                         color: .Some(c_text_primary()),
                         font: f_section(),
                     })
-                    v.text("title", shelf.title, title_st)
+                    v.text("title", shelves[s_idx].title, title_st)
                 }
 
-                match shelf.layout {
+                match shelves[s_idx].layout {
                     .CardGrid => {
-                        let item_count: u64 = shelf.items.len()
+                        let item_count: u64 = shelves[s_idx].items.len()
                         let row_count: u64 = (item_count + grid_cols - 1u64) / grid_cols
                         v.col("grid", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
                             for r in 0u64..row_count {
@@ -501,8 +504,8 @@ priv fn draw_shelves(
                                 let row_end: u64 = std.num.min<u64>(row_start + grid_cols, item_count)
                                 v.row_at("crow", r, ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
                                     for i_idx in row_start..row_end {
-                                        let item: ytm_core.BrowseItem = shelf.items[i_idx].clone()
-                                        let thumb: str = ytm_core.upscale_ytm_thumbnail(item.thumbnail_url, 256u32)
+                                        let thumb: str = ytm_core.upscale_ytm_thumbnail(shelves[s_idx].items[i_idx].thumbnail_url, 180u32)
+                                        let is_round: bool = shelves[s_idx].items[i_idx].is_round
                                         let click_msg: Msg = if is_collection_extra {
                                             Msg.ClickCollectionExtraItem { shelf_idx: s_idx, item_idx: i_idx }
                                         } else {
@@ -530,10 +533,10 @@ priv fn draw_shelves(
                                             style: card_st,
                                         }) { mut v =>
                                             v.on_click(move click_msg)
-                                            draw_artwork(mut v, s, "art", thumb, 140.0, 6.0, item.is_round, "♪", f_icon_lg())
-                                            v.text("ct", ytm_core.trunc_utf8(item.title, 17u64), t_st)
-                                            if !item.subtitle.is_empty() {
-                                                v.text("cs", ytm_core.trunc_utf8(item.subtitle, 20u64), sub_st)
+                                            draw_artwork(mut v, s, "art", thumb, 140.0, 6.0, is_round, "♪", f_icon_lg())
+                                            v.text("ct", ytm_core.trunc_utf8(shelves[s_idx].items[i_idx].title, 17u64), t_st)
+                                            if !shelves[s_idx].items[i_idx].subtitle.is_empty() {
+                                                v.text("cs", ytm_core.trunc_utf8(shelves[s_idx].items[i_idx].subtitle, 20u64), sub_st)
                                             }
                                         }
                                     }
@@ -543,15 +546,14 @@ priv fn draw_shelves(
                     }
                     .TrackList => {
                         v.col("tlist", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                            for i_idx in 0u64..shelf.items.len() {
-                                let item: ytm_core.BrowseItem = shelf.items[i_idx].clone()
-                                let is_active: bool = if item.track is .Some(t) {
+                            for i_idx in 0u64..shelves[s_idx].items.len() {
+                                let is_active: bool = if shelves[s_idx].items[i_idx].track is .Some(t) {
                                     !current_vid.is_empty() && t.video_id == current_vid
                                 } else {
                                     false
                                 }
-                                let thumb: str = ytm_core.upscale_ytm_thumbnail(item.thumbnail_url, 120u32)
-                                let dur_txt: str = if item.track is .Some(t) { t.duration_text.clone() } else { "" }
+                                let thumb: str = ytm_core.upscale_ytm_thumbnail(shelves[s_idx].items[i_idx].thumbnail_url, 96u32)
+                                let dur_txt: str = if shelves[s_idx].items[i_idx].track is .Some(t) { t.duration_text.clone() } else { "" }
                                 let click_msg: Msg = if is_collection_extra {
                                     Msg.ClickCollectionExtraItem { shelf_idx: s_idx, item_idx: i_idx }
                                 } else {
@@ -588,9 +590,9 @@ priv fn draw_shelves(
                                     v.row("left", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
                                         draw_artwork(mut v, s, "art", thumb, 44.0, 4.0, false, "♪", f_body())
                                         v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                            v.text("t", ytm_core.trunc_utf8(item.title, 64u64), t_st)
-                                            if !item.subtitle.is_empty() {
-                                                v.text("sub", ytm_core.trunc_utf8(item.subtitle, 72u64), sub_st)
+                                            v.text("t", ytm_core.trunc_utf8(shelves[s_idx].items[i_idx].title, 64u64), t_st)
+                                            if !shelves[s_idx].items[i_idx].subtitle.is_empty() {
+                                                v.text("sub", ytm_core.trunc_utf8(shelves[s_idx].items[i_idx].subtitle, 72u64), sub_st)
                                             }
                                         }
                                     }
@@ -608,8 +610,12 @@ priv fn draw_shelves(
 }
 
 priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.CollectionDetail) {
-    let thumb_url: str = ytm_core.upscale_ytm_thumbnail(col.thumbnail_url, 256u32)
-    let current_vid: str = if s.current_track() is .Some(t) { t.video_id.clone() } else { "" }
+    let thumb_url: str = ytm_core.upscale_ytm_thumbnail(col.thumbnail_url, 180u32)
+    let current_vid: str = if s.queue_index is .Some(ci) && ci < s.queue.len() {
+        s.queue[ci].video_id.clone()
+    } else {
+        ""
+    }
 
     let hero_st = v.style(ui.Style {
         bg: .Some(c_bg_surface()),
@@ -686,9 +692,8 @@ priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.C
         // Track rows
         v.col("col_tracks", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(24.0) }) { mut v =>
             for idx in 0u64..col.tracks.len() {
-                let track: ytm_core.Track = col.tracks[idx].clone()
-                let is_active: bool = !current_vid.is_empty() && track.video_id == current_vid
-                let thumb: str = ytm_core.upscale_ytm_thumbnail(track.thumbnail_url, 120u32)
+                let is_active: bool = !current_vid.is_empty() && col.tracks[idx].video_id == current_vid
+                let thumb: str = ytm_core.upscale_ytm_thumbnail(col.tracks[idx].thumbnail_url, 96u32)
                 let num_lbl: str = if is_active { "▶" } else { "${idx + 1u64}" }
 
                 let row_st = v.style(ui.Style {
@@ -731,12 +736,12 @@ priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.C
                             draw_artwork(mut v, s, "art", thumb, 40.0, 4.0, false, "♪", f_small())
                         }
                         v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("t", ytm_core.trunc_utf8(track.title, 62u64), t_st)
-                            v.text("a", ytm_core.trunc_utf8(track.artist, 64u64), a_st)
+                            v.text("t", ytm_core.trunc_utf8(col.tracks[idx].title, 62u64), t_st)
+                            v.text("a", ytm_core.trunc_utf8(col.tracks[idx].artist, 64u64), a_st)
                         }
                     }
-                    if !track.duration_text.is_empty() {
-                        v.text("dur", track.duration_text, dur_st)
+                    if !col.tracks[idx].duration_text.is_empty() {
+                        v.text("dur", col.tracks[idx].duration_text, dur_st)
                     }
                 }
             }
@@ -822,7 +827,7 @@ priv fn draw_main_content(mut v: ui.View<Msg>, s: AppState) {
         bg: .Some(c_bg_base()),
     })
     v.scroll("main_scroll", ui.Box { w: .Fill, h: .Fill, style: base_st }) { mut v =>
-        v.col("main_inner", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.col_rev("main_inner", s.main_rev, ui.Box { w: .Fill, h: .Hug }) { mut v =>
             // Dismissible status banner
             if s.status_banner is .Some(banner) {
                 let ban_st = v.style(ui.Style {
@@ -969,7 +974,7 @@ priv fn draw_drawer(mut v: ui.View<Msg>, s: AppState) {
         v.rect("dr_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: border_st })
         v.col("drawer", ui.Box { w: .Fixed { pt: 310.0 }, h: .Fill, style: drawer_st }) { mut v =>
             // Tab bar
-            v.row("dr_tabs", ui.Box {
+            v.row_rev("dr_tabs", s.drawer_rev, ui.Box {
                 w: .Fill,
                 h: .Hug,
                 gap: 8.0,
@@ -1001,109 +1006,110 @@ priv fn draw_drawer(mut v: ui.View<Msg>, s: AppState) {
             // Scrollable drawer body (distinct scroll keys so Up Next and Lyrics keep separate scroll positions)
             let drawer_scroll_key: str = if is_queue { "drawer_queue_scroll" } else { "drawer_lyrics_scroll" }
             v.scroll(drawer_scroll_key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                if is_queue {
-                    v.col("q_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
-                        if s.queue.is_empty() {
-                            let muted_st = v.style(ui.Style {
-                                color: .Some(c_text_muted()),
-                                font: f_small(),
-                            })
-                            v.col("q_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0) }) { mut v =>
-                                v.text("msg", "Queue is empty. Play any song to start listening.", muted_st)
-                            }
-                        } else {
-                            let cur: u64 = s.queue_index ?? 0u64
-                            let start: u64 = cur.saturating_sub(5u64)
-                            let end: u64 = std.num.min<u64>(start + 45u64, s.queue.len())
-                            for idx in start..end {
-                                let t: ytm_core.Track = s.queue[idx].clone()
-                                let active: bool = s.queue_index == .Some(idx)
-                                let thumb: str = ytm_core.upscale_ytm_thumbnail(t.thumbnail_url, 96u32)
-                                let row_st = v.style(ui.Style {
-                                    bg: .Some(if active { c_accent_soft() } else { c_bg_sidebar() }),
-                                    hover_bg: .Some(c_bg_hover()),
-                                    radius: 6.0,
-                                    pad: ui.Insets.xy(8.0, 6.0),
-                                })
-                                let t_st = v.style(ui.Style {
-                                    color: .Some(if active { c_accent() } else { c_text_primary() }),
-                                    font: f_small_bold(),
-                                })
-                                let a_st = v.style(ui.Style {
+                v.col_rev("drawer_body", s.drawer_rev, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    if is_queue {
+                        v.col("q_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                            if s.queue.is_empty() {
+                                let muted_st = v.style(ui.Style {
                                     color: .Some(c_text_muted()),
-                                    font: f_micro(),
+                                    font: f_small(),
                                 })
-                                let d_st = v.style(ui.Style {
-                                    color: .Some(c_text_muted()),
-                                    font: f_mono(),
-                                })
-                                v.row_at("qi", idx, ui.Box {
-                                    w: .Fill,
-                                    h: .Hug,
-                                    gap: 10.0,
-                                    align: .Center,
-                                    justify: .SpaceBetween,
-                                    style: row_st,
-                                }) { mut v =>
-                                    v.on_click(.PlayQueueIndex { index: idx })
-                                    v.row("ql", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                                        draw_artwork(mut v, s, "art", thumb, 36.0, 4.0, false, "♪", f_small())
-                                        v.col("qm", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                            v.text("t", ytm_core.trunc_utf8(t.title, 25u64), t_st)
-                                            v.text("a", ytm_core.trunc_utf8(t.artist, 28u64), a_st)
+                                v.col("q_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0) }) { mut v =>
+                                    v.text("msg", "Queue is empty. Play any song to start listening.", muted_st)
+                                }
+                            } else {
+                                let cur: u64 = s.queue_index ?? 0u64
+                                let start: u64 = cur.saturating_sub(5u64)
+                                let end: u64 = std.num.min<u64>(start + 45u64, s.queue.len())
+                                for idx in start..end {
+                                    let active: bool = s.queue_index == .Some(idx)
+                                    let thumb: str = ytm_core.upscale_ytm_thumbnail(s.queue[idx].thumbnail_url, 96u32)
+                                    let row_st = v.style(ui.Style {
+                                        bg: .Some(if active { c_accent_soft() } else { c_bg_sidebar() }),
+                                        hover_bg: .Some(c_bg_hover()),
+                                        radius: 6.0,
+                                        pad: ui.Insets.xy(8.0, 6.0),
+                                    })
+                                    let t_st = v.style(ui.Style {
+                                        color: .Some(if active { c_accent() } else { c_text_primary() }),
+                                        font: f_small_bold(),
+                                    })
+                                    let a_st = v.style(ui.Style {
+                                        color: .Some(c_text_muted()),
+                                        font: f_micro(),
+                                    })
+                                    let d_st = v.style(ui.Style {
+                                        color: .Some(c_text_muted()),
+                                        font: f_mono(),
+                                    })
+                                    v.row_at("qi", idx, ui.Box {
+                                        w: .Fill,
+                                        h: .Hug,
+                                        gap: 10.0,
+                                        align: .Center,
+                                        justify: .SpaceBetween,
+                                        style: row_st,
+                                    }) { mut v =>
+                                        v.on_click(.PlayQueueIndex { index: idx })
+                                        v.row("ql", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                            draw_artwork(mut v, s, "art", thumb, 36.0, 4.0, false, "♪", f_small())
+                                            v.col("qm", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                                v.text("t", ytm_core.trunc_utf8(s.queue[idx].title, 25u64), t_st)
+                                                v.text("a", ytm_core.trunc_utf8(s.queue[idx].artist, 28u64), a_st)
+                                            }
                                         }
-                                    }
-                                    if !t.duration_text.is_empty() {
-                                        v.text("d", t.duration_text, d_st)
+                                        if !s.queue[idx].duration_text.is_empty() {
+                                            v.text("d", s.queue[idx].duration_text, d_st)
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                } else if s.lyrics_loading {
-                    let muted_st = v.style(ui.Style {
-                        color: .Some(c_text_muted()),
-                        font: f_small(),
-                    })
-                    v.col("lyr_load", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0) }) { mut v =>
-                        v.text("msg", "Fetching lyrics...", muted_st)
-                    }
-                } else if s.lyrics is .Some(lyr) {
-                    let lines: Vec<str> = lyr.text.lines()
-                    let line_st = v.style(ui.Style {
-                        color: .Some(c_text_primary()),
-                        font: f_body(),
-                    })
-                    let gap_st = v.style(ui.Style {
-                        color: .Some(c_text_muted()),
-                        font: f_small(),
-                    })
-                    v.col("lyr_col", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.all(20.0) }) { mut v =>
-                        for i in 0u64..lines.len() {
-                            let ln: str = lines[i].trim()
-                            if ln.is_empty() {
-                                v.text("l_$i", " ", gap_st)
-                            } else {
-                                v.text("l_$i", lines[i], line_st)
+                    } else if s.lyrics_loading {
+                        let muted_st = v.style(ui.Style {
+                            color: .Some(c_text_muted()),
+                            font: f_small(),
+                        })
+                        v.col("lyr_load", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0) }) { mut v =>
+                            v.text("msg", "Fetching lyrics...", muted_st)
+                        }
+                    } else if s.lyrics is .Some(lyr) {
+                        let lines: Vec<str> = lyr.text.lines()
+                        let line_st = v.style(ui.Style {
+                            color: .Some(c_text_primary()),
+                            font: f_body(),
+                        })
+                        let gap_st = v.style(ui.Style {
+                            color: .Some(c_text_muted()),
+                            font: f_small(),
+                        })
+                        v.col("lyr_col", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                            for i in 0u64..lines.len() {
+                                let ln: str = lines[i].trim()
+                                if ln.is_empty() {
+                                    v.text("l_$i", " ", gap_st)
+                                } else {
+                                    v.text("l_$i", lines[i], line_st)
+                                }
+                            }
+                            if lyr.source is .Some(src) && !src.is_empty() {
+                                v.col("src_wrap", ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    pad: ui.Insets { top: 14.0, left: 0.0, right: 0.0, bottom: 0.0 },
+                                }) { mut v =>
+                                    v.text("src", src, gap_st)
+                                }
                             }
                         }
-                        if lyr.source is .Some(src) && !src.is_empty() {
-                            v.col("src_wrap", ui.Box {
-                                w: .Fill,
-                                h: .Hug,
-                                pad: ui.Insets { top: 14.0, left: 0.0, right: 0.0, bottom: 0.0 },
-                            }) { mut v =>
-                                v.text("src", src, gap_st)
-                            }
+                    } else {
+                        let muted_st = v.style(ui.Style {
+                            color: .Some(c_text_muted()),
+                            font: f_small(),
+                        })
+                        v.col("lyr_none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0) }) { mut v =>
+                            v.text("msg", "No lyrics available for this track.", muted_st)
                         }
-                    }
-                } else {
-                    let muted_st = v.style(ui.Style {
-                        color: .Some(c_text_muted()),
-                        font: f_small(),
-                    })
-                    v.col("lyr_none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0) }) { mut v =>
-                        v.text("msg", "No lyrics available for this track.", muted_st)
                     }
                 }
             }
@@ -1189,18 +1195,18 @@ priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
         }) { mut v =>
             // Left: Artwork + Track Meta + Codec + Like / Dislike (300px — balanced with pl_right)
             v.row("pl_left", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-                if s.current_track() is .Some(t) {
-                    let thumb: str = t.card_thumbnail()
-                    let liked: bool = t.like_status == .Like
-                    let disliked: bool = t.like_status == .Dislike
+                if s.queue_index is .Some(cur_idx) && cur_idx < s.queue.len() {
+                    let thumb: str = s.queue[cur_idx].thumb_sized(180u32)
+                    let liked: bool = s.queue[cur_idx].like_status == .Like
+                    let disliked: bool = s.queue[cur_idx].like_status == .Dislike
                     draw_artwork(mut v, s, "now_art", thumb, 52.0, 6.0, false, "♪", f_icon_md())
 
                     let t_st = v.style(ui.Style { color: .Some(c_text_primary()), font: f_body_bold() })
                     let a_st = v.style(ui.Style { color: .Some(c_text_secondary()), font: f_small() })
                     let c_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_micro() })
                     v.col("now_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text("nt", ytm_core.trunc_utf8(t.title, 23u64), t_st)
-                        v.text("na", ytm_core.trunc_utf8(t.artist, 27u64), a_st)
+                        v.text("nt", ytm_core.trunc_utf8(s.queue[cur_idx].title, 23u64), t_st)
+                        v.text("na", ytm_core.trunc_utf8(s.queue[cur_idx].artist, 27u64), a_st)
                         if !s.codec_label.is_empty() {
                             v.text("nc", ytm_core.trunc_utf8(s.codec_label, 30u64), c_st)
                         }

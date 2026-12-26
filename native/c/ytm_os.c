@@ -33,6 +33,7 @@
 #define YTM_CMD_RING_CAP        64
 #define YTM_TRAY_ICON_ID        1
 
+#define WM_YTM_UI_WAKE          (WM_APP + 1)
 #define WM_YTM_TRAY             (WM_APP + 101)
 #define WM_YTM_UPDATE_TOOLTIP   (WM_APP + 102)
 #define WM_YTM_SMTC_METADATA    (WM_APP + 103)
@@ -100,6 +101,9 @@ static uint32_t     g_cmd_head = 0;
 static uint32_t     g_cmd_tail = 0;
 static uint32_t     g_cmd_count = 0;
 
+static volatile LONG g_ui_wake_pending = 0;
+static volatile LONG g_ui_wake_tick = 0;
+
 static void push_os_command(int32_t cmd_id, double arg) {
     AcquireSRWLockExclusive(&g_cmd_lock);
     if (g_cmd_count == YTM_CMD_RING_CAP) {
@@ -111,9 +115,11 @@ static void push_os_command(int32_t cmd_id, double arg) {
     g_cmd_tail = (g_cmd_tail + 1u) % YTM_CMD_RING_CAP;
     g_cmd_count++;
     ReleaseSRWLockExclusive(&g_cmd_lock);
+    ytm_os_wake_ui();
 }
 
 int32_t ytm_os_poll_command(double *out_arg, size_t out_arg_len) {
+    InterlockedExchange(&g_ui_wake_pending, 0);
     int32_t cmd_id = YTM_OS_CMD_NONE;
     double arg = 0.0;
 
@@ -142,6 +148,7 @@ static int32_t g_wheel_y_dip = 0;
 static int32_t g_wheel_delta = 0;
 
 int32_t ytm_os_poll_wheel(int32_t *out_xy_delta, size_t len) {
+    InterlockedExchange(&g_ui_wake_pending, 0);
     int32_t hit = 0;
     int32_t x = 0, y = 0, d = 0;
 
@@ -338,11 +345,12 @@ static volatile LONG g_minimize_to_tray = 1;
 static volatile LONG g_allow_quit = 0;
 
 static HANDLE   g_helper_thread = NULL;
-static HANDLE   g_helper_ready_ev = NULL;
 static void * volatile g_helper_hwnd = NULL;
 static HICON    g_tray_icon = NULL;
+static int      g_tray_icon_owned = 0;
 static UINT     g_msg_taskbar_created = 0;
 static int      g_tray_added = 0;
+static volatile LONG g_os_shutting_down = 0;
 
 static inline HWND load_main_hwnd(void) {
     return (HWND)InterlockedCompareExchangePointer(&g_main_hwnd, NULL, NULL);
@@ -360,6 +368,29 @@ static inline void store_helper_hwnd(HWND h) {
     InterlockedExchangePointer(&g_helper_hwnd, (PVOID)h);
 }
 
+void ytm_os_wake_ui(void) {
+    HWND hwnd = load_main_hwnd();
+    if (hwnd == NULL || !IsWindow(hwnd)) return;
+
+    DWORD now = GetTickCount();
+    int should_post = 0;
+    if (InterlockedCompareExchange(&g_ui_wake_pending, 1, 0) == 0) {
+        should_post = 1;
+    } else {
+        DWORD prev = (DWORD)InterlockedCompareExchange(&g_ui_wake_tick, 0, 0);
+        if ((DWORD)(now - prev) >= 8u) {
+            should_post = 1;
+        }
+    }
+
+    if (should_post) {
+        InterlockedExchange(&g_ui_wake_tick, (LONG)now);
+        if (!PostMessageW(hwnd, WM_YTM_UI_WAKE, 0, 0)) {
+            InterlockedExchange(&g_ui_wake_pending, 0);
+        }
+    }
+}
+
 typedef struct {
     wchar_t tooltip[128];
     wchar_t title[256];
@@ -370,6 +401,8 @@ typedef struct {
     int32_t playing;
     double  position_secs;
     double  playback_duration_secs;
+    int     has_pending_meta;
+    int     has_pending_playback;
 } YtmPendingOsState;
 
 static SRWLOCK           g_state_lock = SRWLOCK_INIT;
@@ -1065,8 +1098,9 @@ static LRESULT CALLBACK os_helper_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LP
 static DWORD WINAPI os_helper_thread_proc(LPVOID param) {
     (void)param;
 
-    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    HRESULT hr_ro = RoInitialize(RO_INIT_SINGLETHREADED);
+    if (InterlockedCompareExchange(&g_os_shutting_down, 0, 0) != 0) {
+        return 0;
+    }
 
     HINSTANCE hinst = GetModuleHandleW(NULL);
     const wchar_t *cls_name = L"YtmBloodOsHelperWndClass";
@@ -1092,35 +1126,65 @@ static DWORD WINAPI os_helper_thread_proc(LPVOID param) {
 
     store_helper_hwnd(hwnd);
 
-    if (hwnd != NULL) {
+    if (hwnd == NULL || InterlockedCompareExchange(&g_os_shutting_down, 0, 0) != 0) {
+        if (hwnd != NULL) DestroyWindow(hwnd);
+        store_helper_hwnd(NULL);
+        UnregisterClassW(cls_name, hinst);
+        return 0;
+    }
+
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT hr_ro = RoInitialize(RO_INIT_SINGLETHREADED);
+
+    // Share the single procedural crimson YTM HICON created in ytm_os_attach_window
+    if (g_app_icon != NULL) {
+        g_tray_icon = g_app_icon;
+        g_tray_icon_owned = 0;
+    } else {
         g_tray_icon = create_ytm_hicon();
+        g_tray_icon_owned = 1;
+    }
 
+    AcquireSRWLockExclusive(&g_state_lock);
+    if (g_pending.tooltip[0] == L'\0') {
+        wcsncpy(g_pending.tooltip, L"Heartbeat \u2014 YouTube Music", 127);
+        g_pending.tooltip[127] = L'\0';
+    }
+    ReleaseSRWLockExclusive(&g_state_lock);
+
+    tray_add_or_update(hwnd, NIM_ADD);
+    hotkeys_register_all(hwnd);
+    smtc_init_on_helper(load_main_hwnd(), hwnd);
+
+    if (InterlockedCompareExchange(&g_os_shutting_down, 0, 0) != 0) {
+        tray_remove(hwnd);
+        hotkeys_unregister_all(hwnd);
+        smtc_shutdown_on_helper();
+        DestroyWindow(hwnd);
+    } else {
+        // Apply any SMTC updates queued before async init finished
+        int apply_meta = 0, apply_pb = 0;
         AcquireSRWLockExclusive(&g_state_lock);
-        if (g_pending.tooltip[0] == L'\0') {
-            wcsncpy(g_pending.tooltip, L"Heartbeat \u2014 YouTube Music", 127);
-            g_pending.tooltip[127] = L'\0';
-        }
+        apply_meta = g_pending.has_pending_meta;
+        apply_pb = g_pending.has_pending_playback;
+        g_pending.has_pending_meta = 0;
+        g_pending.has_pending_playback = 0;
         ReleaseSRWLockExclusive(&g_state_lock);
+        if (apply_meta) smtc_apply_metadata_on_helper();
+        if (apply_pb) smtc_apply_playback_on_helper();
 
-        tray_add_or_update(hwnd, NIM_ADD);
-        hotkeys_register_all(hwnd);
-        smtc_init_on_helper(load_main_hwnd(), hwnd);
+        MSG msg;
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 
-    if (g_helper_ready_ev != NULL) {
-        SetEvent(g_helper_ready_ev);
-    }
-
-    MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    if (g_tray_icon != NULL) {
+    if (g_tray_icon != NULL && g_tray_icon_owned) {
         DestroyIcon(g_tray_icon);
-        g_tray_icon = NULL;
     }
+    g_tray_icon = NULL;
+    g_tray_icon_owned = 0;
     store_helper_hwnd(NULL);
     UnregisterClassW(cls_name, hinst);
 
@@ -1198,6 +1262,10 @@ static LRESULT CALLBACK main_wnd_subclass_proc(HWND hwnd, UINT msg, WPARAM wPara
             break;
         }
 
+        case WM_YTM_UI_WAKE:
+            InterlockedExchange(&g_ui_wake_pending, 0);
+            break;
+
         case WM_MOUSEWHEEL: {
             int32_t delta = (int32_t)GET_WHEEL_DELTA_WPARAM(wParam);
             POINT pt;
@@ -1217,6 +1285,7 @@ static LRESULT CALLBACK main_wnd_subclass_proc(HWND hwnd, UINT msg, WPARAM wPara
             g_wheel_delta += delta;
             g_wheel_pending = 1;
             ReleaseSRWLockExclusive(&g_wheel_lock);
+            ytm_os_wake_ui();
             break;
         }
 
@@ -1278,23 +1347,18 @@ int32_t ytm_os_attach_window(const uint8_t *win_title, size_t title_len) {
         g_orig_wndproc = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)main_wnd_subclass_proc);
     }
 
-    // Start dedicated STA helper thread for Tray + Hotkeys + SMTC
+    // Start dedicated STA helper thread asynchronously (non-blocking: returns immediately
+    // without stalling UI first-paint on RoInitialize / SMTC / Shell_NotifyIconW!)
     if (g_helper_thread == NULL) {
-        g_helper_ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        InterlockedExchange(&g_os_shutting_down, 0);
         g_helper_thread = CreateThread(NULL, 0, os_helper_thread_proc, NULL, 0, NULL);
-        if (g_helper_ready_ev != NULL) {
-            if (g_helper_thread != NULL) {
-                WaitForSingleObject(g_helper_ready_ev, 1000);
-            }
-            CloseHandle(g_helper_ready_ev);
-            g_helper_ready_ev = NULL;
-        }
     }
 
     return 1;
 }
 
 void ytm_os_shutdown(void) {
+    InterlockedExchange(&g_os_shutting_down, 1);
     InterlockedExchange(&g_allow_quit, 1);
 
     HWND main_h = load_main_hwnd();
@@ -1378,6 +1442,7 @@ void ytm_os_smtc_update_metadata(
     utf8_to_wide_fixed(album, album_len, g_pending.album, 256);
     utf8_to_wide_fixed(cover_url, cover_len, g_pending.cover_url, 1024);
     g_pending.meta_duration_secs = clamp_secs(duration_secs);
+    g_pending.has_pending_meta = 1;
     ReleaseSRWLockExclusive(&g_state_lock);
 
     HWND h = load_helper_hwnd();
@@ -1391,6 +1456,7 @@ void ytm_os_smtc_update_playback(int32_t playing, double position_secs, double d
     g_pending.playing = (playing == 1) ? 1 : ((playing == 2) ? 2 : 0);
     g_pending.position_secs = clamp_secs(position_secs);
     g_pending.playback_duration_secs = clamp_secs(duration_secs);
+    g_pending.has_pending_playback = 1;
     ReleaseSRWLockExclusive(&g_state_lock);
 
     HWND h = load_helper_hwnd();

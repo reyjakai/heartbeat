@@ -34,12 +34,27 @@ pub struct ArtEntry {
     pub last_used: u64
 }
 
-/// Decodes JPEG/PNG/WebP/GIF/BMP bytes via pure-Blood `pkg/image` and scales down
-/// proportionally so neither dimension exceeds `max_dim` (<= 256px keeps GPU RAM tiny).
-pub fn decode_artwork_rgba(url: str, bytes: [u8], max_dim: u32) -> Option<DecodedArt> {
+/// Decodes JPEG/PNG/WebP/GIF/BMP bytes via hardware-SIMD native WIC first,
+/// falling back to pure-Blood `pkg/image`, and scales down proportionally so
+/// neither dimension exceeds `max_dim` (<= 360px keeps GPU RAM tiny).
+pub fn decode_artwork_rgba(url: str, bytes: [u8], max_dim: u32) -> Option<DecodedArt> needs { ytm_native.YtmSys } {
     if bytes.len() == 0u64 {
         return .None
     }
+    let cap: u32 = if max_dim == 0u32 { 256u32 } else if max_dim > 360u32 { 360u32 } else { max_dim }
+
+    let wic_opt: Option<(u32, u32, Vec<u8>)> = ytm_native.wic_decode_rgba(bytes, cap)
+    if move wic_opt is .Some((w, h, rgba)) {
+        if w > 0u32 && h > 0u32 && !rgba.is_empty() {
+            return .Some(DecodedArt {
+                url: url.clone(),
+                rgba: move rgba,
+                w: w,
+                h: h,
+            })
+        }
+    }
+
     let decoded_opt: Option<image.Image> = try {
         .Some(image.decode(bytes, image.Caps { max_pixels: ART_DECODE_MAX_PIXELS })?)
     } catch {
@@ -54,7 +69,6 @@ pub fn decode_artwork_rgba(url: str, bytes: [u8], max_dim: u32) -> Option<Decode
         return .None
     }
 
-    let cap: u32 = if max_dim == 0u32 { 256u32 } else if max_dim > 360u32 { 360u32 } else { max_dim }
     if img.w <= cap && img.h <= cap {
         return .Some(DecodedArt {
             url: url.clone(),
@@ -143,6 +157,16 @@ pub fn ArtCache.lookup(cache: ArtCache, url: str) -> Option<ui.ImageId> {
 /// Returns the number of currently resident GPU textures.
 pub fn ArtCache.loaded_count(cache: ArtCache) -> u64 {
     cache.entries.len()
+}
+
+/// Returns true while any artwork fetch/decode request is still in-flight.
+pub fn ArtCache.has_pending(cache: ArtCache) -> bool {
+    !cache.pending.is_empty()
+}
+
+/// Returns true when decoded artwork frames are waiting to be uploaded to D3D12.
+pub fn ArtCache.has_pending_uploads(cache: ArtCache) -> bool {
+    !cache.pending_uploads.is_empty()
 }
 
 /// Touches an existing texture's LRU timestamp, or marks `url` as pending for `gen` and returns `true`

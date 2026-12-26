@@ -244,6 +244,7 @@ static DWORD WINAPI cipher_worker_proc(LPVOID param) {
                                 cipher_set_js_exception(new_ctx, "QuickJS base.js eval error");
                                 JS_FreeValue(new_ctx, v_base);
                                 JS_FreeContext(new_ctx);
+                                JS_RunGC(rt);
                                 res = -1;
                             } else {
                                 JS_FreeValue(new_ctx, v_base);
@@ -264,10 +265,13 @@ static DWORD WINAPI cipher_worker_proc(LPVOID param) {
                                 if (!is_fn) {
                                     cipher_set_error("_yt_player.__ytm_resolve hook not registered");
                                     JS_FreeContext(new_ctx);
+                                    JS_RunGC(rt);
                                     res = -1;
                                 } else {
                                     ctx = new_ctx;
+                                    // Immediately reclaim parse/AST temporaries from 3.2 MB base.js
                                     JS_RunGC(rt);
+                                    JS_SetGCThreshold(rt, 256 * 1024);
                                     cipher_set_error(NULL);
                                     InterlockedExchange(&g_cipher_ready, 1);
                                     res = 0;

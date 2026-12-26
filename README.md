@@ -1,36 +1,41 @@
 # Heartbeat
 
-A fast, lightweight, native Windows desktop client for **YouTube Music**, built in the **Blood** programming language (`v0.0.22`) with a **Direct3D 12 + DirectComposition + DirectWrite** GPU UI (`pkg/ui`), pure-Blood image decoding (`pkg/image`), pure-Blood `std.json.Doc` InnerTube parsing and RFC 3174 SHA-1 authentication, and a hardened C23 Windows platform shim.
+A fast, lightweight, native Windows desktop client for **YouTube Music**, built in the **Blood** programming language (`v0.0.22`) with a **Direct3D 12 + DirectComposition + DirectWrite** event-driven GPU UI (`pkg/ui`), hardware-SIMD WIC artwork decoding (with pure-Blood `pkg/image` fallback), pure-Blood `std.json.Doc` InnerTube parsing and RFC 3174 SHA-1 authentication, and a hardened C23 Windows platform shim.
 
 Zero Electron, zero persistent browser processes while listening — the ephemeral Edge WebView2 sign-in window captures your session, encrypts it with Windows DPAPI, and deletes its temporary profile immediately on exit.
 
 ## Highlights & Benchmark (Blood vs Rust)
 
-Measured side-by-side on Windows 11 against an equivalent native Rust desktop client:
+Measured side-by-side on Windows 11 (`QueryProcessCycleTime` in `Mcyc/s`, 3-run medians, live YouTube Music Opus playback) against an equivalent native Rust desktop client:
 
 | Metric | Heartbeat (Blood) | Rust Native Client | Difference |
 |---|---:|---:|---|
-| Release Binary Size | **4.74 MB** | 15.02 MB | **3.17× smaller** |
-| Cold Startup to Visible Window | **461 ms** | 474 ms | ~13 ms faster |
-| Idle Threads / Handles | **33 / 778** | 107 / 887 | **3.24× fewer threads** |
-| Idle Private Memory (settled) | **187.4 MB** | 188.5 MB | ~1.1 MB lower |
-| Hidden-in-Tray CPU (4s) | **0.0 ms** | 0.0 ms | 0 Hz idle parity |
-| Single-Instance Restore | **28 ms** | 31 ms | Instant foreground restore |
+| Release Binary Size (`--opt=3 --lto=thin`) | **5.02 MiB** (`5.27 MB`) | 15.02 MiB | **2.99× smaller** (0 external DLLs) |
+| Startup to Visible / First Paint (3-run med) | **303 ms / 352 ms** | 479 ms / 527 ms | **37% / 33% faster** |
+| Visible Idle CPU (`QueryProcessCycleTime`) | **2.23–2.68 Mcyc/s** (`0.00%`) | 35.2 Mcyc/s | **13–16× fewer cycles** |
+| Active Playback CPU (Visible, Opus 48kHz) | **34.38 Mcyc/s** | 50.2 Mcyc/s | **1.46× fewer cycles** (-31.5%) |
+| Hidden-in-Tray CPU (Paused / Playing) | **1.67 / 14.38 Mcyc/s** | 18.8 / 30.9 Mcyc/s | **11.3× / 2.15× fewer cycles** |
+| Idle Memory (Working Set / Private WS / Private Bytes) | **123.1 / 71.7 / 159.6 MB** | 143.7 / 92.6 / 192.8 MB | **-20.6 / -20.9 / -33.2 MB** |
+| Active Playback Peak WS / Private Bytes | **176.0 / 198.9 MB** | 177.8 / 202.5 MB | **Lower peak & committed RAM** |
+| Threads / Handles (Idle / Playing) | **33 / 758** · **38 / 916** | 100 / 842 · 106 / 1,010 | **~3× fewer threads** |
+| Single-Instance Restore (3-run med) | **16.0 ms** | 24.8 ms | **35% faster** |
+| Clean Exit (`Ctrl+Q`, 3-run med) | **78.9 ms** | 76.1 ms | Instant, 0 leftovers |
 
 ## Architecture
 
 Heartbeat is organized as a 4-member Blood workspace (`workspace.blood`):
 
 - **`core/` (`ytm_core`)** — Pure Blood domain models, config/session schemas, RFC 3174 SHA-1 & `SAPISIDHASH` header signing, strict HTTPS host allowlists & header sanitization, YouTube `base.js` cipher extraction, and `std.json.Doc` InnerTube JSON parsers (Home, Explore, Library, Liked Songs, Search, Collections, Up Next, Lyrics, Account, Audio format selection).
-- **`native/` (`ytm_native`)** — Minimal, hardened C23 Windows platform shim (`ytm_http.c`, `ytm_cipher.c`, `ytm_audio.c`, `ytm_os.c`, `ytm_auth_webview.c`) exposing `extern service YtmSys`:
-  - WinHTTP HTTPS/HTTP2 client with response caps and strict redirect/header hardening
+- **`native/` (`ytm_native`)** — Minimal, hardened C23 Windows platform shim (`ytm_http.c`, `ytm_wic.c`, `ytm_cipher.c`, `ytm_audio.c`, `ytm_os.c`, `ytm_auth_webview.c`) exposing `extern service YtmSys`:
+  - WinHTTP HTTPS/HTTP2 client with pooled connections, response caps, and strict redirect/header hardening
+  - Hardware-SIMD Windows Imaging Component (`windowscodecs.dll`) RGBA decode & Fant downscaler
   - Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) encrypted session storage
-  - Embedded QuickJS runtime with memory, stack, and execution-time limits for YouTube `sig`/`n` deciphering
-  - Chunked HTTP/2 + Windows Media Foundation (Opus & DASH fMP4 AAC) + WASAPI streaming audio engine with gapless prefetch & lock-free peak meter
-  - Single-instance mutex, System Tray icon/menu, Global Hotkeys, and Windows System Media Transport Controls (SMTC)
+  - Embedded QuickJS runtime (lazy-initialized on first ciphered playback) with memory, stack, and execution-time limits for YouTube `sig`/`n` deciphering
+  - Chunked HTTP/2 + zero-COM EBML/WebM demuxer feeding `MSOpusDecoder` MFT directly (lazy MF fallback for DASH fMP4 AAC) + auto-pausing WASAPI streaming engine with gapless prefetch & lock-free telemetry
+  - Single-instance mutex, event-driven `WM_APP + 1` UI wake, System Tray icon/menu, Global Hotkeys, and Windows System Media Transport Controls (SMTC)
   - Ephemeral WebView2 Google Sign-In subprocess (`--auth-window`)
 - **`ytm/` (`ytm_client`)** — Pure Blood InnerTube API client (all 11 endpoints, 4-tier audio resolver, bounded 20-minute stream cache), DPAPI session storage (`%LOCALAPPDATA%\heartbeat\`, with automatic one-time import from previous `ytm-blood` / `ytm-rs` sessions), and SHA-1 disk-cached artwork fetcher.
-- **`app/` (`ytm_app`)** — Native Direct3D 12 + DirectWrite UI (`Obsidian & Crimson` theme, bounded GPU LRU texture cache, non-blocking API / Artwork / Auth background workers, Queue & Lyrics drawer, interactive seek & volume controls).
+- **`app/` (`ytm_app`)** — Event-driven Native Direct3D 12 + DirectWrite UI (`Obsidian & Crimson` theme, `col_rev`/`row_rev` subtree memoization, zero-timer idle/tray loop, bounded GPU LRU texture cache, dedicated Play / Browse / 3× Parallel Art / Auth background workers, Queue & Lyrics drawer, interactive seek & volume controls).
 
 ## Controls & Keyboard Shortcuts
 
@@ -64,7 +69,8 @@ blood lint core ytm app native
 blood test
 
 # Build optimized Windows GUI release executable
-blood build ytm_app.main --release -o heartbeat.exe
+blood build ytm_app.main --release --opt=3 --lto=thin -o heartbeat.exe
+editbin /NOLOGO /SUBSYSTEM:WINDOWS heartbeat.exe
 
 # Launch Heartbeat
 .\heartbeat.exe

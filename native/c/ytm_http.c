@@ -78,6 +78,116 @@ static HINTERNET ytm_http_get_session(void) {
 }
 
 // ============================================================================
+// Thread-Safe Ref-Counted WinHTTP hConnect LRU Pool (HTTP/2 Connection Reuse)
+// ============================================================================
+
+#define YTM_HTTP_CONN_POOL_SIZE 8
+
+typedef struct YtmHttpConnEntry {
+    wchar_t host[260];
+    INTERNET_PORT port;
+    HINTERNET hConnect;
+    volatile LONG ref_count;
+    uint64_t last_used;
+} YtmHttpConnEntry;
+
+static SRWLOCK g_http_conn_lock = SRWLOCK_INIT;
+static YtmHttpConnEntry *g_http_conn_pool[YTM_HTTP_CONN_POOL_SIZE] = {0};
+static uint64_t g_http_conn_tick = 0;
+
+static void ytm_http_conn_release(YtmHttpConnEntry *e) {
+    if (!e) return;
+    if (InterlockedDecrement(&e->ref_count) == 0) {
+        if (e->hConnect) {
+            WinHttpCloseHandle(e->hConnect);
+        }
+        free(e);
+    }
+}
+
+static YtmHttpConnEntry *ytm_http_conn_acquire(HINTERNET sess, const wchar_t *whost, INTERNET_PORT port) {
+    if (!sess || !whost) return NULL;
+    size_t hlen = wcslen(whost);
+    if (hlen == 0 || hlen >= 260) {
+        // Fallback: uncached single-use entry
+        HINTERNET hConn = WinHttpConnect(sess, whost, port, 0);
+        if (!hConn) return NULL;
+        YtmHttpConnEntry *e = (YtmHttpConnEntry *)calloc(1, sizeof(YtmHttpConnEntry));
+        if (!e) {
+            WinHttpCloseHandle(hConn);
+            return NULL;
+        }
+        e->port = port;
+        e->hConnect = hConn;
+        e->ref_count = 1;
+        return e;
+    }
+
+    AcquireSRWLockExclusive(&g_http_conn_lock);
+    for (int i = 0; i < YTM_HTTP_CONN_POOL_SIZE; i++) {
+        YtmHttpConnEntry *e = g_http_conn_pool[i];
+        if (e && e->port == port && _wcsicmp(e->host, whost) == 0) {
+            e->last_used = ++g_http_conn_tick;
+            InterlockedIncrement(&e->ref_count);
+            ReleaseSRWLockExclusive(&g_http_conn_lock);
+            return e;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_http_conn_lock);
+
+    HINTERNET hConn = WinHttpConnect(sess, whost, port, 0);
+    if (!hConn) return NULL;
+
+    YtmHttpConnEntry *fresh = (YtmHttpConnEntry *)calloc(1, sizeof(YtmHttpConnEntry));
+    if (!fresh) {
+        WinHttpCloseHandle(hConn);
+        return NULL;
+    }
+    memcpy(fresh->host, whost, (hlen + 1) * sizeof(wchar_t));
+    fresh->port = port;
+    fresh->hConnect = hConn;
+    fresh->ref_count = 2; // 1 for pool + 1 for caller
+
+    YtmHttpConnEntry *evicted = NULL;
+    AcquireSRWLockExclusive(&g_http_conn_lock);
+    // Check if another thread inserted the same host:port concurrently
+    for (int i = 0; i < YTM_HTTP_CONN_POOL_SIZE; i++) {
+        YtmHttpConnEntry *e = g_http_conn_pool[i];
+        if (e && e->port == port && _wcsicmp(e->host, whost) == 0) {
+            e->last_used = ++g_http_conn_tick;
+            InterlockedIncrement(&e->ref_count);
+            ReleaseSRWLockExclusive(&g_http_conn_lock);
+            // Discard duplicate fresh handle
+            WinHttpCloseHandle(fresh->hConnect);
+            free(fresh);
+            return e;
+        }
+    }
+
+    int slot = -1;
+    uint64_t oldest_tick = UINT64_MAX;
+    for (int i = 0; i < YTM_HTTP_CONN_POOL_SIZE; i++) {
+        if (!g_http_conn_pool[i]) {
+            slot = i;
+            break;
+        }
+        if (g_http_conn_pool[i]->last_used < oldest_tick) {
+            oldest_tick = g_http_conn_pool[i]->last_used;
+            slot = i;
+        }
+    }
+    fresh->last_used = ++g_http_conn_tick;
+    evicted = g_http_conn_pool[slot];
+    g_http_conn_pool[slot] = fresh;
+    ReleaseSRWLockExclusive(&g_http_conn_lock);
+
+    if (evicted) {
+        ytm_http_conn_release(evicted);
+    }
+    return fresh;
+}
+
+// ============================================================================
 // UTF-8 <-> UTF-16 & Local AppData Helpers
 // ============================================================================
 
@@ -315,9 +425,9 @@ uint64_t ytm_http_send(
     }
     wpath[wp] = L'\0';
 
-    HINTERNET hConnect = WinHttpConnect(sess, whost, uc.nPort, 0);
+    YtmHttpConnEntry *conn = ytm_http_conn_acquire(sess, whost, uc.nPort);
     free(whost);
-    if (!hConnect) {
+    if (!conn) {
         free(wpath);
         free(wmethod);
         free(wurl);
@@ -325,7 +435,7 @@ uint64_t ytm_http_send(
     }
 
     HINTERNET hRequest = WinHttpOpenRequest(
-        hConnect,
+        conn->hConnect,
         wmethod,
         wpath,
         NULL,
@@ -338,7 +448,7 @@ uint64_t ytm_http_send(
     free(wurl);
 
     if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
+        ytm_http_conn_release(conn);
         return 0;
     }
 
@@ -376,7 +486,7 @@ uint64_t ytm_http_send(
 
     if (!ok) {
         WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
+        ytm_http_conn_release(conn);
         return 0;
     }
 
@@ -391,7 +501,7 @@ uint64_t ytm_http_send(
             WINHTTP_NO_HEADER_INDEX
         )) {
         WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
+        ytm_http_conn_release(conn);
         return 0;
     }
 
@@ -400,7 +510,7 @@ uint64_t ytm_http_send(
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
         WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
+        ytm_http_conn_release(conn);
         return 0;
     }
 
@@ -455,7 +565,7 @@ uint64_t ytm_http_send(
     }
 
     WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
+    ytm_http_conn_release(conn);
 
     if (!ok) {
         free(buf);

@@ -9,6 +9,7 @@ Package {
         windows: Link {
             c_sources: [
                 "c/ytm_http.c",
+                "c/ytm_wic.c",
                 "c/ytm_cipher.c",
                 "c/ytm_audio.c",
                 "c/ytm_os.c",
@@ -21,6 +22,7 @@ Package {
             include_dirs: ["c", "c/quickjs", "c/webview2"]
             lib_dirs: ["c/webview2"]
             c_flags: [
+                "-O3",
                 "-DWIN32_LEAN_AND_MEAN",
                 "-DNOMINMAX",
                 "-DUNICODE",
@@ -50,6 +52,7 @@ Package {
                 "shlwapi",
                 "avrt",
                 "winmm",
+                "windowscodecs",
                 "WebView2LoaderStatic"
             ]
         }

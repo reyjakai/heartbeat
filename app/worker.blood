@@ -1,23 +1,30 @@
 namespace ytm_app
 
 // ============================================================================
-// Non-Blocking Background Workers (API Worker + Artwork Worker + Auth Worker)
+// Non-Blocking Background Workers (Play + Browse + Parallel Art + Auth)
 // ============================================================================
 
 pub enum WorkReq {
-    WarmCipher
     SetSession { session: Option<ytm_core.AuthSession> }
+    CleanupStaleAuth
     LoadHome
     LoadExplore
     LoadLibrary
     LoadLikedSongs
     LoadCollection { browse_id: str }
     Search { search_seq: u64, query: str, filter: ytm_core.SearchFilter }
-    ResolveAndPlay { play_seq: u64, track: ytm_core.Track }
     FetchUpNext { video_id: str, playlist_id: Option<str> }
     FetchLyrics { video_id: str, browse_id: str }
     SetLike { video_id: str, status: ytm_core.LikeStatus }
     FetchAccountInfo
+    Shutdown
+}
+
+pub enum PlayReq {
+    InitAudio { volume: f32, muted: bool }
+    WarmCipher
+    SetSession { session: Option<ytm_core.AuthSession> }
+    ResolveAndPlay { play_seq: u64, track: ytm_core.Track }
     PrefetchNext { video_id: str }
     Shutdown
 }
@@ -34,6 +41,7 @@ pub enum AuthReq {
 }
 
 pub enum WorkResp {
+    AudioInitialized
     HomeLoaded { result: Result<Vec<ytm_core.Shelf>, str> }
     ExploreLoaded { result: Result<Vec<ytm_core.Shelf>, str> }
     LibraryLoaded { result: Result<Vec<ytm_core.Shelf>, str> }
@@ -53,12 +61,19 @@ pub enum WorkResp {
     ArtSkipped { url: str, gen: u64 }
 }
 
+pub const ART_GEN_SHUTDOWN: u64 = std.u64.MAX
+
 pub fn load_art_gen(art_gen: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
     std.sync.Shared.with<std.sync.Atomic<u64>, u64>(art_gen, { a => a.load(std.sync.Ordering.Acquire) })
 }
 
 pub fn store_art_gen(art_gen: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(art_gen, { a => a.store(val, std.sync.Ordering.Release) })
+}
+
+priv fn send_resp(resp_ch: std.sync.Channel<WorkResp>, move resp: WorkResp) needs { ytm_native.YtmSys } {
+    let _ = resp_ch.send(move resp)
+    ytm_native.os_wake_ui()
 }
 
 priv fn handle_google_signin() -> Result<ytm_core.AuthSession, str> needs { ytm_native.YtmSys, std.sys.Fs } {
@@ -77,13 +92,71 @@ priv fn handle_google_signin() -> Result<ytm_core.AuthSession, str> needs { ytm_
     .Ok(move session)
 }
 
-/// Named worker loop owning `YtmClient` for InnerTube browsing, playback resolution,
-/// QuickJS cipher warming, Up Next, Lyrics, Like/Dislike, and Google sign-in subprocesses.
+/// Dedicated high-priority playback worker owning its own `YtmClient` for
+/// audio initialization, `ResolveAndPlay`, `PrefetchNext`, and `WarmCipher`
+/// so clicking a track is never blocked behind browse / UpNext / Lyrics requests.
+pub fn run_play_worker(
+    play_req_ch: std.sync.Channel<PlayReq>,
+    resp_ch: std.sync.Channel<WorkResp>,
+    initial_session: Option<ytm_core.AuthSession>,
+) needs { ytm_native.YtmSys } {
+    let client: ytm_client.YtmClient = ytm_client.YtmClient.new(initial_session)
+    loop {
+        let req_opt: Option<PlayReq> = try {
+            .Some(play_req_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None
+        }
+        let .Some(req) = move req_opt else {
+            break
+        }
+        match move req {
+            .Shutdown => {
+                break
+            }
+            .InitAudio { volume, muted } => {
+                let _ = ytm_native.audio_init()
+                ytm_native.audio_set_volume(volume)
+                ytm_native.audio_set_muted(muted)
+                send_resp(resp_ch, .AudioInitialized)
+            }
+            .WarmCipher => {
+                client.warm_up_cipher()
+            }
+            .SetSession { session } => {
+                client.set_session(session)
+            }
+            .ResolveAndPlay { play_seq, track } => {
+                match client.resolve_audio_stream(track.video_id) {
+                    .Ok(stream) => {
+                        send_resp(resp_ch, .StreamResolved {
+                            play_seq: play_seq,
+                            track: move track,
+                            stream: move stream,
+                        })
+                    }
+                    .Err(e) => {
+                        send_resp(resp_ch, .StreamError {
+                            play_seq: play_seq,
+                            error: move e,
+                        })
+                    }
+                }
+            }
+            .PrefetchNext { video_id } => {
+                let _ = client.resolve_audio_stream(video_id)
+            }
+        }
+    }
+}
+
+/// Named browse/metadata worker loop owning `YtmClient` for InnerTube browsing,
+/// Up Next, Lyrics, Like/Dislike, Account info, and stale auth profile cleanup.
 pub fn run_api_worker(
     req_ch: std.sync.Channel<WorkReq>,
     resp_ch: std.sync.Channel<WorkResp>,
     initial_session: Option<ytm_core.AuthSession>,
-) needs { ytm_native.YtmSys } {
+) needs { ytm_native.YtmSys, std.sys.Fs } {
     let client: ytm_client.YtmClient = ytm_client.YtmClient.new(initial_session)
     loop {
         let req_opt: Option<WorkReq> = try {
@@ -98,68 +171,51 @@ pub fn run_api_worker(
             .Shutdown => {
                 break
             }
-            .WarmCipher => {
-                client.warm_up_cipher()
-            }
             .SetSession { session } => {
                 client.set_session(session)
             }
+            .CleanupStaleAuth => {
+                ytm_client.cleanup_stale_auth_webview_dirs()
+            }
             .LoadHome => {
                 let res = client.fetch_home()
-                let _ = resp_ch.send(.HomeLoaded { result: move res })
+                send_resp(resp_ch, .HomeLoaded { result: move res })
             }
             .LoadExplore => {
                 let res = client.fetch_explore()
-                let _ = resp_ch.send(.ExploreLoaded { result: move res })
+                send_resp(resp_ch, .ExploreLoaded { result: move res })
             }
             .LoadLibrary => {
                 let res = client.fetch_library()
-                let _ = resp_ch.send(.LibraryLoaded { result: move res })
+                send_resp(resp_ch, .LibraryLoaded { result: move res })
             }
             .LoadLikedSongs => {
                 let res = client.fetch_liked_songs()
-                let _ = resp_ch.send(.LikedLoaded { result: move res })
+                send_resp(resp_ch, .LikedLoaded { result: move res })
             }
             .LoadCollection { browse_id } => {
                 let res = client.fetch_collection(browse_id)
-                let _ = resp_ch.send(.CollectionLoaded { browse_id: move browse_id, result: move res })
+                send_resp(resp_ch, .CollectionLoaded { browse_id: move browse_id, result: move res })
             }
             .Search { search_seq, query, filter } => {
                 let res = client.search(query, filter)
-                let _ = resp_ch.send(.SearchLoaded {
+                send_resp(resp_ch, .SearchLoaded {
                     search_seq: search_seq,
                     query: move query,
                     result: move res,
                 })
             }
-            .ResolveAndPlay { play_seq, track } => {
-                match client.resolve_audio_stream(track.video_id) {
-                    .Ok(stream) => {
-                        let _ = resp_ch.send(.StreamResolved {
-                            play_seq: play_seq,
-                            track: move track,
-                            stream: move stream,
-                        })
-                    }
-                    .Err(e) => {
-                        let _ = resp_ch.send(.StreamError {
-                            play_seq: play_seq,
-                            error: move e,
-                        })
-                    }
-                }
-            }
             .FetchUpNext { video_id, playlist_id } => {
                 let res = client.fetch_up_next(video_id, playlist_id)
-                let _ = resp_ch.send(.UpNextLoaded { video_id: move video_id, result: move res })
+                send_resp(resp_ch, .UpNextLoaded { video_id: move video_id, result: move res })
             }
             .FetchLyrics { video_id, browse_id } => {
                 let res = client.fetch_lyrics(browse_id)
-                let _ = resp_ch.send(.LyricsLoaded { video_id: move video_id, result: move res })
+                send_resp(resp_ch, .LyricsLoaded { video_id: move video_id, result: move res })
             }
             .SetLike { video_id, status } => {
                 let res = client.set_like_status(video_id, status)
-                let _ = resp_ch.send(.LikeUpdated {
+                send_resp(resp_ch, .LikeUpdated {
                     video_id: move video_id,
                     status: status,
                     result: move res,
@@ -170,10 +226,7 @@ pub fn run_api_worker(
                     .Ok(opt) => move opt,
                     .Err(_) => .None,
                 }
-                let _ = resp_ch.send(.AccountLoaded { info: move info })
-            }
-            .PrefetchNext { video_id } => {
-                let _ = client.resolve_audio_stream(video_id)
+                send_resp(resp_ch, .AccountLoaded { info: move info })
             }
         }
     }
@@ -184,6 +237,7 @@ pub fn run_api_worker(
 pub fn run_auth_worker(
     auth_req_ch: std.sync.Channel<AuthReq>,
     api_req_ch: std.sync.Channel<WorkReq>,
+    play_req_ch: std.sync.Channel<PlayReq>,
     resp_ch: std.sync.Channel<WorkResp>,
 ) needs { ytm_native.YtmSys, std.sys.Fs } {
     loop {
@@ -203,10 +257,11 @@ pub fn run_auth_worker(
                 match handle_google_signin() {
                     .Ok(session) => {
                         let _ = api_req_ch.send(.SetSession { session: .Some(session.clone()) })
-                        let _ = resp_ch.send(.AuthSucceeded { session: move session })
+                        let _ = play_req_ch.send(.SetSession { session: .Some(session.clone()) })
+                        send_resp(resp_ch, .AuthSucceeded { session: move session })
                     }
                     .Err(e) => {
-                        let _ = resp_ch.send(.AuthFailed { error: move e })
+                        send_resp(resp_ch, .AuthFailed { error: move e })
                     }
                 }
             }
@@ -214,8 +269,9 @@ pub fn run_auth_worker(
     }
 }
 
-/// Dedicated artwork worker loop: fetches disk-cached/HTTP album art and decodes/resizes
-/// via pure-Blood `pkg/image` in parallel without ever blocking InnerTube API or audio calls.
+/// Dedicated artwork worker loop (spawned in parallel): fetches disk-cached/HTTP album art
+/// and decodes/resizes via native SIMD WIC (with pure-Blood `pkg/image` fallback) without
+/// ever blocking InnerTube API or audio calls.
 /// Skips stale page-scoped requests immediately when `art_gen` has advanced.
 pub fn run_art_worker(
     art_req_ch: std.sync.Channel<ArtReq>,
@@ -223,6 +279,9 @@ pub fn run_art_worker(
     art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { ytm_native.YtmSys, std.sys.Fs } {
     loop {
+        if load_art_gen(art_gen) == ART_GEN_SHUTDOWN {
+            break
+        }
         let req_opt: Option<ArtReq> = try {
             .Some(art_req_ch.recv()?)
         } catch {
@@ -231,27 +290,38 @@ pub fn run_art_worker(
         let .Some(req) = move req_opt else {
             break
         }
+        if load_art_gen(art_gen) == ART_GEN_SHUTDOWN {
+            break
+        }
         match move req {
             .Shutdown => {
                 break
             }
             .FetchArt { url, max_px, gen } => {
-                if gen != 0u64 && gen != load_art_gen(art_gen) {
-                    let _ = resp_ch.send(.ArtSkipped { url: move url, gen: gen })
+                let cur_gen: u64 = load_art_gen(art_gen)
+                if cur_gen == ART_GEN_SHUTDOWN {
+                    break
+                }
+                if gen != 0u64 && gen != cur_gen {
+                    send_resp(resp_ch, .ArtSkipped { url: move url, gen: gen })
                     continue
                 }
                 if ytm_client.fetch_artwork_bytes(url) is .Some(bytes) {
-                    if gen != 0u64 && gen != load_art_gen(art_gen) {
-                        let _ = resp_ch.send(.ArtSkipped { url: move url, gen: gen })
+                    let after_gen: u64 = load_art_gen(art_gen)
+                    if after_gen == ART_GEN_SHUTDOWN {
+                        break
+                    }
+                    if gen != 0u64 && gen != after_gen {
+                        send_resp(resp_ch, .ArtSkipped { url: move url, gen: gen })
                         continue
                     }
                     if decode_artwork_rgba(url, bytes.view_of(), max_px) is .Some(art) {
-                        let _ = resp_ch.send(.ArtDecoded { art: move art })
+                        send_resp(resp_ch, .ArtDecoded { art: move art })
                     } else {
-                        let _ = resp_ch.send(.ArtFailed { url: move url })
+                        send_resp(resp_ch, .ArtFailed { url: move url })
                     }
                 } else {
-                    let _ = resp_ch.send(.ArtFailed { url: move url })
+                    send_resp(resp_ch, .ArtFailed { url: move url })
                 }
             }
         }

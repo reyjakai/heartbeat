@@ -28,27 +28,25 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
         }
     }
 
-    // Clean up any leftover ephemeral WebView2 auth profile directories from prior runs.
-    ytm_client.cleanup_stale_auth_webview_dirs()
-
     let cfg: ytm_core.AppConfig = ytm_client.load_config()
     let session: Option<ytm_core.AuthSession> = ytm_client.load_session()
-    let initial_session: Option<ytm_core.AuthSession> = session.clone()
+    let api_initial_session: Option<ytm_core.AuthSession> = session.clone()
+    let play_initial_session: Option<ytm_core.AuthSession> = session.clone()
     let seed: u64 = ytm_native.unix_secs()
 
-    let _ = ytm_native.audio_init()
-    ytm_native.audio_set_volume(cfg.volume)
-    ytm_native.audio_set_muted(cfg.muted)
-
+    let init_vol: f32 = cfg.volume
+    let init_muted: bool = cfg.muted
     let state: AppState = AppState.new(cfg, move session, seed)
 
     let api_req_ch: std.sync.Channel<WorkReq> = std.sync.Channel.new<WorkReq>(0u64)
+    let play_req_ch: std.sync.Channel<PlayReq> = std.sync.Channel.new<PlayReq>(0u64)
     let art_req_ch: std.sync.Channel<ArtReq> = std.sync.Channel.new<ArtReq>(0u64)
     let auth_req_ch: std.sync.Channel<AuthReq> = std.sync.Channel.new<AuthReq>(0u64)
     let resp_ch: std.sync.Channel<WorkResp> = std.sync.Channel.new<WorkResp>(0u64)
     let art_gen: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
     defer {
         std.sync.Channel.release(move api_req_ch)
+        std.sync.Channel.release(move play_req_ch)
         std.sync.Channel.release(move art_req_ch)
         std.sync.Channel.release(move auth_req_ch)
         std.sync.Channel.release(move resp_ch)
@@ -58,37 +56,56 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
     let exit_code: u8 = 0u8
 
     scope {
-        let api_task = fork { run_api_worker(api_req_ch, resp_ch, initial_session) }
-        let art_task = fork { run_art_worker(art_req_ch, resp_ch, art_gen) }
-        let auth_task = fork { run_auth_worker(auth_req_ch, api_req_ch, resp_ch) }
+        let play_task = fork { run_play_worker(play_req_ch, resp_ch, play_initial_session) }
+        let api_task = fork { run_api_worker(api_req_ch, resp_ch, api_initial_session) }
+        let art_task_1 = fork { run_art_worker(art_req_ch, resp_ch, art_gen) }
+        let art_task_2 = fork { run_art_worker(art_req_ch, resp_ch, art_gen) }
+        let art_task_3 = fork { run_art_worker(art_req_ch, resp_ch, art_gen) }
+        let auth_task = fork { run_auth_worker(auth_req_ch, api_req_ch, play_req_ch, resp_ch) }
         defer {
+            // Signal art workers to abort queued thumbnails immediately without draining the FIFO
+            store_art_gen(art_gen, ART_GEN_SHUTDOWN)
+            let _ = play_req_ch.send(.Shutdown)
             let _ = api_req_ch.send(.Shutdown)
             let _ = art_req_ch.send(.Shutdown)
+            let _ = art_req_ch.send(.Shutdown)
+            let _ = art_req_ch.send(.Shutdown)
             let _ = auth_req_ch.send(.Shutdown)
+            std.sync.Channel.close(play_req_ch)
             std.sync.Channel.close(api_req_ch)
             std.sync.Channel.close(art_req_ch)
             std.sync.Channel.close(auth_req_ch)
             std.sync.Channel.close(resp_ch)
+            // Join play_task before audio_shutdown so InitAudio can never overlap shutdown
+            let _ = std.tasks.Task.join(move play_task)
+            ytm_native.audio_shutdown()
             let _ = std.tasks.Task.join(move api_task)
-            let _ = std.tasks.Task.join(move art_task)
+            let _ = std.tasks.Task.join(move art_task_1)
+            let _ = std.tasks.Task.join(move art_task_2)
+            let _ = std.tasks.Task.join(move art_task_3)
             let _ = std.tasks.Task.join(move auth_task)
         }
 
+        // Kick off WASAPI audio init asynchronously on play_worker before opening the UI window
+        let _ = play_req_ch.send(.InitAudio { volume: init_vol, muted: init_muted })
+        state.bootstrap(api_req_ch)
+
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        // Runs BEFORE r.close() so HWND unsubclass & audio_stop happen cleanly while window exists
         defer {
-            ytm_client.save_config(state.config)
+            store_art_gen(art_gen, ART_GEN_SHUTDOWN)
+            if state.config_dirty {
+                ytm_client.save_config(state.config)
+                state.config_dirty = false
+            }
             ytm_native.audio_stop()
-            ytm_native.audio_shutdown()
             if !is_smoke {
                 ytm_native.os_shutdown()
             }
         }
 
-        state.bootstrap(api_req_ch)
-
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
         let opened: bool = false
-        let os_attached: bool = false
         let clean: bool = true
         let smoke_ready_draws: u64 = 0u64
         defer {
@@ -99,16 +116,40 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
 
         while !r.should_exit() && !state.quit_requested {
             clean = false
+
+            let bg_dirty: bool = state.poll_background(
+                api_req_ch,
+                play_req_ch,
+                art_req_ch,
+                resp_ch,
+                art_gen,
+                false,
+            )
+            if state.quit_requested {
+                clean = true
+                break
+            }
+
             r.sh.clear()
             r.sh.window(ui.app.MAIN, APP_WINDOW_TITLE, 1280.0, 820.0)
-            let tick_ms: i64 = if is_smoke {
-                80
-            } else if !state.last_window_visible {
-                500
+            let active_visual_playback: bool = state.last_window_visible
+                && (state.is_playing || (state.is_buffering && !state.resolving_track) || state.seeking)
+            if is_smoke {
+                r.sh.every("app_tick", std.time.millis(80), Msg.Tick)
+                r.set_idle_wait_ms(80u64)
+            } else if active_visual_playback {
+                r.sh.every("app_tick", std.time.millis(125), Msg.Tick)
+                r.set_idle_wait_ms(125u64)
+            } else if !state.last_window_visible && (state.is_playing || state.is_buffering) {
+                // Hidden in tray while playing: zero UI draws, 1 Hz wake for 75% prefetch & EOF advance
+                r.set_idle_wait_ms(1000u64)
+            } else if state.loading_page || state.resolving_track || state.art.has_pending() {
+                // Async network/art in-flight: os_wake_ui() wakes in <1ms; 100ms cap avoids any pre-wait race
+                r.set_idle_wait_ms(100u64)
             } else {
-                100
+                // True idle (visible or hidden in tray): zero timers, zero draws, <1ms event-driven wake
+                r.set_idle_wait_ms(2000u64)
             }
-            r.sh.every("app_tick", std.time.millis(tick_ms), Msg.Tick)
             r.reconcile_windows()
 
             if !opened {
@@ -118,10 +159,14 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                     break
                 }
                 opened = true
-                if !is_smoke && !os_attached {
-                    os_attached = ytm_native.os_attach_window(APP_WINDOW_TITLE)
+                if !is_smoke && !state.os_attached {
+                    state.os_attached = ytm_native.os_attach_window(APP_WINDOW_TITLE)
                     ytm_native.os_set_minimize_to_tray(state.config.minimize_to_tray)
                 }
+            }
+
+            if bg_dirty && (state.last_window_visible || is_smoke) {
+                r.invalidate(ui.app.MAIN)
             }
 
             let pump = r.begin_pre_shell()
@@ -131,7 +176,7 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                         if r.is_post_route() {
                             break
                         }
-                        if r.check_quit_after_step() {
+                        if state.quit_requested || r.check_quit_after_step() {
                             clean = true
                             state.quit_requested = true
                             break
@@ -146,10 +191,17 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                         pump = r.poll_and_begin_route()
                     }
                     .Draw { slot } => {
+                        if state.quit_requested {
+                            r.abort_turn()
+                            clean = true
+                            break
+                        }
                         let leased = r.take_slot(slot)
                         if move leased is .Some(lw) {
                             defer r.restore_slot(slot, move lw)
-                            let _ = state.art.flush_uploads(mut lw.sh)
+                            if state.art.flush_uploads(mut lw.sh) {
+                                state.bump_art_revs()
+                            }
                             let cur_focus: ui.Id = lw.session.scene.eph.focus
                             state.search_focused = cur_focus == search_input_id()
                             state.cookie_focused = cur_focus == cookie_input_id()
@@ -182,7 +234,22 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                     }
                     .On { slot, msg } => {
                         let sink = r.begin_on_any(slot)
-                        state.handle(move msg, mut sink, api_req_ch, art_req_ch, auth_req_ch, resp_ch, art_gen)
+                        state.handle(
+                            move msg,
+                            mut sink,
+                            api_req_ch,
+                            play_req_ch,
+                            art_req_ch,
+                            auth_req_ch,
+                            resp_ch,
+                            art_gen,
+                        )
+                        if state.quit_requested {
+                            let _ = r.end_on_any(slot, move sink)
+                            r.abort_turn()
+                            clean = true
+                            break
+                        }
                         pump = r.end_on_any(slot, move sink)
                     }
                     .ShellChange { .. } => {
