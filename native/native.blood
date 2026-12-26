@@ -1,0 +1,532 @@
+namespace ytm_native
+
+// Raw C FFI binding to native/c/ytm_native.h
+pub shareable extern service YtmSys {
+    // HTTP, DPAPI, Paths, Clock, Subprocess (ytm_http.c)
+    fn local_appdata(mut out: [u8]) -> i32 = "ytm_local_appdata"
+    fn dpapi_protect(in_data: [u8], mut out: [u8]) -> i32 = "ytm_dpapi_protect"
+    fn dpapi_unprotect(in_data: [u8], mut out: [u8]) -> i32 = "ytm_dpapi_unprotect"
+    fn http_send(method: [u8], url: [u8], headers_crlf: [u8], body: [u8]) -> u64 = "ytm_http_send"
+    fn http_status(handle: u64) -> i32 = "ytm_http_status"
+    fn http_body_len(handle: u64) -> u64 = "ytm_http_body_len"
+    fn http_body_copy(handle: u64, mut out: [u8]) -> u64 = "ytm_http_body_copy"
+    fn http_free(handle: u64) = "ytm_http_free"
+    fn unix_secs() -> u64 = "ytm_unix_secs"
+    fn spawn_auth_window(mut out_json: [u8]) -> i32 = "ytm_spawn_auth_window"
+    fn get_clipboard_text(mut out: [u8]) -> i32 = "ytm_get_clipboard_text"
+
+    // QuickJS Signature & n-Parameter Cipher (ytm_cipher.c)
+    fn cipher_init(patched_js: [u8]) -> i32 = "ytm_cipher_init"
+    fn cipher_is_ready() -> i32 = "ytm_cipher_is_ready"
+    fn cipher_resolve(raw_url: [u8], sp: [u8], s: [u8], mut out_url: [u8]) -> i32 = "ytm_cipher_resolve"
+    fn cipher_last_error(mut out: [u8]) -> i32 = "ytm_cipher_last_error"
+
+    // Chunked HTTP/2 + Media Foundation + WASAPI Streaming Audio (ytm_audio.c)
+    fn audio_init() -> i32 = "ytm_audio_init"
+    fn audio_shutdown() = "ytm_audio_shutdown"
+    fn audio_load(
+        url: [u8],
+        ua: [u8],
+        codec_hint: [u8],
+        content_length: u64,
+        bitrate: u32,
+        duration_secs: f64,
+    ) -> u64 = "ytm_audio_load"
+    fn audio_play() = "ytm_audio_play"
+    fn audio_pause() = "ytm_audio_pause"
+    fn audio_stop() = "ytm_audio_stop"
+    fn audio_seek(secs: f64) = "ytm_audio_seek"
+    fn audio_set_volume(vol: f32) = "ytm_audio_set_volume"
+    fn audio_set_muted(muted: i32) = "ytm_audio_set_muted"
+    fn audio_is_playing() -> i32 = "ytm_audio_is_playing"
+    fn audio_is_buffering() -> i32 = "ytm_audio_is_buffering"
+    fn audio_position_ms() -> u64 = "ytm_audio_position_ms"
+    fn audio_duration_ms() -> u64 = "ytm_audio_duration_ms"
+    fn audio_peak() -> f32 = "ytm_audio_peak"
+    fn audio_generation() -> u64 = "ytm_audio_generation"
+    fn audio_finished_generation() -> u64 = "ytm_audio_finished_generation"
+    fn audio_codec_label(mut out: [u8]) -> i32 = "ytm_audio_codec_label"
+    fn audio_last_error(mut out: [u8]) -> i32 = "ytm_audio_last_error"
+    fn audio_probe_decode(
+        url: [u8],
+        ua: [u8],
+        codec_hint: [u8],
+        content_length: u64,
+        seek_byte_offset: u64,
+    ) -> i32 = "ytm_audio_probe_decode"
+
+    // Windows OS Integrations: Single Instance, Tray, Hotkeys, SMTC (ytm_os.c)
+    fn os_single_instance_acquire(mutex_name: [u8], win_title: [u8]) -> i32 = "ytm_os_single_instance_acquire"
+    fn os_single_instance_release() = "ytm_os_single_instance_release"
+    fn os_attach_window(win_title: [u8]) -> i32 = "ytm_os_attach_window"
+    fn os_shutdown() = "ytm_os_shutdown"
+    fn os_set_minimize_to_tray(enabled: i32) = "ytm_os_set_minimize_to_tray"
+    fn os_allow_quit(allow: i32) = "ytm_os_allow_quit"
+    fn os_show_window() = "ytm_os_show_window"
+    fn os_hide_window() = "ytm_os_hide_window"
+    fn os_is_window_visible() -> i32 = "ytm_os_is_window_visible"
+    fn os_tray_set_tooltip(tip: [u8]) = "ytm_os_tray_set_tooltip"
+    fn os_smtc_update_metadata(
+        title: [u8],
+        artist: [u8],
+        album: [u8],
+        cover_url: [u8],
+        duration_secs: f64,
+    ) = "ytm_os_smtc_update_metadata"
+    fn os_smtc_update_playback(playing: i32, position_secs: f64, duration_secs: f64) = "ytm_os_smtc_update_playback"
+    fn os_poll_command(mut out_arg: [f64]) -> i32 = "ytm_os_poll_command"
+    fn os_poll_wheel(mut out_xy_delta: [i32]) -> i32 = "ytm_os_poll_wheel"
+
+    // Ephemeral WebView2 Google Sign-In Window (ytm_auth_webview.c)
+    fn auth_webview_run(profile_dir: [u8]) -> i32 = "ytm_auth_webview_run"
+}
+
+// ============================================================================
+// High-Level Types
+// ============================================================================
+
+pub struct HttpResponse {
+    pub status: i32
+    pub body: Vec<u8>
+}
+
+pub struct AudioSnapshot {
+    pub playing: bool
+    pub buffering: bool
+    pub position_ms: u64
+    pub duration_ms: u64
+    pub peak: f32
+    pub generation: u64
+    pub finished_generation: u64
+    pub codec_label: str
+    pub last_error: str
+}
+
+@derive(Copy)
+pub enum OsCommand {
+    Play
+    Pause
+    TogglePlayPause
+    Next
+    Previous
+    Stop
+    SeekSecs { secs: f64 }
+    SeekRelativeSecs { delta: f64 }
+    VolumeDelta { delta: f32 }
+    ToggleMute
+    ShowWindow
+    ToggleWindowVisibility
+    Quit
+}
+
+@derive(Copy, Eq)
+pub struct WheelEvent {
+    pub x_dip: i32
+    pub y_dip: i32
+    pub delta: i32
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+priv fn decode_utf8_prefix(buf: [u8], n: i32) -> str {
+    if n <= 0 {
+        return ""
+    }
+    let len = n.to_u64()
+    let capped = if len > buf.len() { buf.len() } else { len }
+    std.text.from_utf8_lossy(buf[0u64..capped])
+}
+
+priv fn copy_prefix_bytes(buf: [u8], n: i32) -> Vec<u8> {
+    if n <= 0 {
+        return []
+    }
+    let len = n.to_u64()
+    let capped = if len > buf.len() { buf.len() } else { len }
+    let out: Vec<u8> = Vec.with_capacity(capped)
+    for i in 0u64..capped {
+        out.push(buf[i])
+    }
+    out
+}
+
+// ============================================================================
+// HTTP, DPAPI, Paths, Clock, Subprocess Wrappers
+// ============================================================================
+
+pub fn http_send(method: str, url: str, headers_crlf: str, body: [u8]) -> HttpResponse needs { YtmSys } {
+    let mb = std.bytes.of_str(method)
+    let ub = std.bytes.of_str(url)
+    let hb = std.bytes.of_str(headers_crlf)
+    let handle = YtmSys.http_send(mb.view_of(), ub.view_of(), hb.view_of(), body)
+    if handle == 0u64 {
+        return HttpResponse { status: 0, body: [] }
+    }
+    let status = YtmSys.http_status(handle)
+    let blen = YtmSys.http_body_len(handle)
+    let out_body: Vec<u8> = if blen > 0u64 {
+        let buf = Vec.filled(blen, 0u8)
+        let copied = YtmSys.http_body_copy(handle, mut buf.items.slice_mut(0u64, blen))
+        if copied == blen {
+            move buf
+        } else {
+            let trimmed: Vec<u8> = Vec.with_capacity(copied)
+            for i in 0u64..copied {
+                trimmed.push(buf[i])
+            }
+            move trimmed
+        }
+    } else {
+        []
+    }
+    YtmSys.http_free(handle)
+    HttpResponse { status: status, body: move out_body }
+}
+
+pub fn http_send_text(method: str, url: str, headers_crlf: str, body: str) -> HttpResponse needs { YtmSys } {
+    let bb = std.bytes.of_str(body)
+    http_send(method, url, headers_crlf, bb.view_of())
+}
+
+pub fn dpapi_protect(plain: [u8]) -> Option<Vec<u8>> needs { YtmSys } {
+    let cap = plain.len() + 4096u64
+    let buf = Vec.filled(cap, 0u8)
+    let n = YtmSys.dpapi_protect(plain, mut buf.items.slice_mut(0u64, cap))
+    if n < -1 {
+        let need = (-n).to_u64()
+        if need > cap && need <= 33_554_432u64 {
+            let buf2 = Vec.filled(need, 0u8)
+            let n2 = YtmSys.dpapi_protect(plain, mut buf2.items.slice_mut(0u64, need))
+            if n2 <= 0 {
+                return .None
+            }
+            return .Some(copy_prefix_bytes(buf2.view_of(), n2))
+        }
+        return .None
+    }
+    if n <= 0 {
+        return .None
+    }
+    .Some(copy_prefix_bytes(buf.view_of(), n))
+}
+
+pub fn dpapi_unprotect(cipher: [u8]) -> Option<Vec<u8>> needs { YtmSys } {
+    let cap = cipher.len() + 4096u64
+    let buf = Vec.filled(cap, 0u8)
+    let n = YtmSys.dpapi_unprotect(cipher, mut buf.items.slice_mut(0u64, cap))
+    if n < -1 {
+        let need = (-n).to_u64()
+        if need > cap && need <= 33_554_432u64 {
+            let buf2 = Vec.filled(need, 0u8)
+            let n2 = YtmSys.dpapi_unprotect(cipher, mut buf2.items.slice_mut(0u64, need))
+            if n2 < 0 {
+                return .None
+            }
+            return .Some(copy_prefix_bytes(buf2.view_of(), n2))
+        }
+        return .None
+    }
+    if n < 0 {
+        return .None
+    }
+    .Some(copy_prefix_bytes(buf.view_of(), n))
+}
+
+pub fn local_appdata() -> Option<str> needs { YtmSys } {
+    let cap = 1024u64
+    let buf = Vec.filled(cap, 0u8)
+    let n = YtmSys.local_appdata(mut buf.items.slice_mut(0u64, cap))
+    if n < -1 {
+        let need = (-n).to_u64()
+        if need > cap && need <= 65536u64 {
+            let buf2 = Vec.filled(need, 0u8)
+            let n2 = YtmSys.local_appdata(mut buf2.items.slice_mut(0u64, need))
+            let s2 = decode_utf8_prefix(buf2.view_of(), n2)
+            return if s2.is_empty() { .None } else { .Some(move s2) }
+        }
+        return .None
+    }
+    let s = decode_utf8_prefix(buf.view_of(), n)
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn unix_secs() -> u64 needs { YtmSys } {
+    YtmSys.unix_secs()
+}
+
+pub fn spawn_auth_window() -> Option<str> needs { YtmSys } {
+    let cap = 524288u64
+    let buf = Vec.filled(cap, 0u8)
+    let n = YtmSys.spawn_auth_window(mut buf.items.slice_mut(0u64, cap))
+    if n < -1 {
+        let need = (-n).to_u64()
+        if need > cap && need <= 1_048_576u64 {
+            let buf2 = Vec.filled(need, 0u8)
+            let n2 = YtmSys.spawn_auth_window(mut buf2.items.slice_mut(0u64, need))
+            let s2 = decode_utf8_prefix(buf2.view_of(), n2)
+            return if s2.is_empty() { .None } else { .Some(move s2) }
+        }
+        return .None
+    }
+    let s = decode_utf8_prefix(buf.view_of(), n)
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn get_clipboard_text() -> Option<str> needs { YtmSys } {
+    let cap = 65536u64
+    let buf = Vec.filled(cap, 0u8)
+    let n = YtmSys.get_clipboard_text(mut buf.items.slice_mut(0u64, cap))
+    if n < -1 {
+        let need = (-n).to_u64()
+        if need > cap && need <= 4_194_304u64 {
+            let buf2 = Vec.filled(need, 0u8)
+            let n2 = YtmSys.get_clipboard_text(mut buf2.items.slice_mut(0u64, need))
+            let s2 = decode_utf8_prefix(buf2.view_of(), n2)
+            return if s2.is_empty() { .None } else { .Some(move s2) }
+        }
+        return .None
+    }
+    let s = decode_utf8_prefix(buf.view_of(), n)
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+// ============================================================================
+// QuickJS Signature & n-Parameter Cipher Wrappers
+// ============================================================================
+
+pub fn cipher_init(patched_js: str) -> bool needs { YtmSys } {
+    let jb = std.bytes.of_str(patched_js)
+    YtmSys.cipher_init(jb.view_of()) == 0
+}
+
+pub fn cipher_is_ready() -> bool needs { YtmSys } {
+    YtmSys.cipher_is_ready() != 0
+}
+
+pub fn cipher_resolve(raw_url: str, sp: str, s: str) -> Option<str> needs { YtmSys } {
+    let ub = std.bytes.of_str(raw_url)
+    let spb = std.bytes.of_str(sp)
+    let sb = std.bytes.of_str(s)
+    let cap = 16384u64
+    let out = Vec.filled(cap, 0u8)
+    let n = YtmSys.cipher_resolve(ub.view_of(), spb.view_of(), sb.view_of(), mut out.items.slice_mut(0u64, cap))
+    if n < -1 {
+        let need = (-n).to_u64()
+        if need > cap && need <= 262144u64 {
+            let out2 = Vec.filled(need, 0u8)
+            let n2 = YtmSys.cipher_resolve(ub.view_of(), spb.view_of(), sb.view_of(), mut out2.items.slice_mut(0u64, need))
+            let resolved2 = decode_utf8_prefix(out2.view_of(), n2)
+            return if resolved2.is_empty() { .None } else { .Some(move resolved2) }
+        }
+        return .None
+    }
+    let resolved = decode_utf8_prefix(out.view_of(), n)
+    if resolved.is_empty() { .None } else { .Some(move resolved) }
+}
+
+pub fn cipher_last_error() -> str needs { YtmSys } {
+    let buf = Vec.filled(1024u64, 0u8)
+    let n = YtmSys.cipher_last_error(mut buf.items.slice_mut(0u64, 1024u64))
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+// ============================================================================
+// Streaming Audio Wrappers
+// ============================================================================
+
+pub fn audio_init() -> bool needs { YtmSys } {
+    YtmSys.audio_init() == 0
+}
+
+pub fn audio_shutdown() needs { YtmSys } {
+    YtmSys.audio_shutdown()
+}
+
+pub fn audio_load(
+    url: str,
+    ua: str,
+    codec_hint: str,
+    content_length: u64,
+    bitrate: u32,
+    duration_secs: f64,
+) -> u64 needs { YtmSys } {
+    let ub = std.bytes.of_str(url)
+    let uab = std.bytes.of_str(ua)
+    let hb = std.bytes.of_str(codec_hint)
+    YtmSys.audio_load(ub.view_of(), uab.view_of(), hb.view_of(), content_length, bitrate, duration_secs)
+}
+
+pub fn audio_play() needs { YtmSys } {
+    YtmSys.audio_play()
+}
+
+pub fn audio_pause() needs { YtmSys } {
+    YtmSys.audio_pause()
+}
+
+pub fn audio_stop() needs { YtmSys } {
+    YtmSys.audio_stop()
+}
+
+pub fn audio_seek(secs: f64) needs { YtmSys } {
+    YtmSys.audio_seek(secs)
+}
+
+pub fn audio_set_volume(vol: f32) needs { YtmSys } {
+    YtmSys.audio_set_volume(vol)
+}
+
+pub fn audio_set_muted(muted: bool) needs { YtmSys } {
+    YtmSys.audio_set_muted(if muted { 1 } else { 0 })
+}
+
+pub fn audio_snapshot() -> AudioSnapshot needs { YtmSys } {
+    let cbuf = Vec.filled(128u64, 0u8)
+    let cn = YtmSys.audio_codec_label(mut cbuf.items.slice_mut(0u64, 128u64))
+    let codec = decode_utf8_prefix(cbuf.view_of(), cn)
+
+    let ebuf = Vec.filled(512u64, 0u8)
+    let en = YtmSys.audio_last_error(mut ebuf.items.slice_mut(0u64, 512u64))
+    let err = decode_utf8_prefix(ebuf.view_of(), en)
+
+    AudioSnapshot {
+        playing: YtmSys.audio_is_playing() != 0
+        buffering: YtmSys.audio_is_buffering() != 0
+        position_ms: YtmSys.audio_position_ms()
+        duration_ms: YtmSys.audio_duration_ms()
+        peak: YtmSys.audio_peak()
+        generation: YtmSys.audio_generation()
+        finished_generation: YtmSys.audio_finished_generation()
+        codec_label: move codec
+        last_error: move err
+    }
+}
+
+pub fn audio_probe_decode(
+    url: str,
+    ua: str,
+    codec_hint: str,
+    content_length: u64,
+    seek_byte_offset: u64,
+) -> i32 needs { YtmSys } {
+    let ub = std.bytes.of_str(url)
+    let uab = std.bytes.of_str(ua)
+    let hb = std.bytes.of_str(codec_hint)
+    YtmSys.audio_probe_decode(ub.view_of(), uab.view_of(), hb.view_of(), content_length, seek_byte_offset)
+}
+
+// ============================================================================
+// Windows OS Integration Wrappers
+// ============================================================================
+
+pub fn os_single_instance_acquire(mutex_name: str, win_title: str) -> bool needs { YtmSys } {
+    let mb = std.bytes.of_str(mutex_name)
+    let tb = std.bytes.of_str(win_title)
+    YtmSys.os_single_instance_acquire(mb.view_of(), tb.view_of()) != 0
+}
+
+pub fn os_single_instance_release() needs { YtmSys } {
+    YtmSys.os_single_instance_release()
+}
+
+pub fn os_attach_window(win_title: str) -> bool needs { YtmSys } {
+    let tb = std.bytes.of_str(win_title)
+    YtmSys.os_attach_window(tb.view_of()) != 0
+}
+
+pub fn os_shutdown() needs { YtmSys } {
+    YtmSys.os_shutdown()
+}
+
+pub fn os_set_minimize_to_tray(enabled: bool) needs { YtmSys } {
+    YtmSys.os_set_minimize_to_tray(if enabled { 1 } else { 0 })
+}
+
+pub fn os_allow_quit(allow: bool) needs { YtmSys } {
+    YtmSys.os_allow_quit(if allow { 1 } else { 0 })
+}
+
+pub fn os_show_window() needs { YtmSys } {
+    YtmSys.os_show_window()
+}
+
+pub fn os_hide_window() needs { YtmSys } {
+    YtmSys.os_hide_window()
+}
+
+pub fn os_is_window_visible() -> bool needs { YtmSys } {
+    YtmSys.os_is_window_visible() != 0
+}
+
+pub fn os_tray_set_tooltip(tip: str) needs { YtmSys } {
+    let tb = std.bytes.of_str(tip)
+    YtmSys.os_tray_set_tooltip(tb.view_of())
+}
+
+pub fn os_smtc_update_metadata(
+    title: str,
+    artist: str,
+    album: str,
+    cover_url: str,
+    duration_secs: f64,
+) needs { YtmSys } {
+    let tb = std.bytes.of_str(title)
+    let ab = std.bytes.of_str(artist)
+    let alb = std.bytes.of_str(album)
+    let cb = std.bytes.of_str(cover_url)
+    YtmSys.os_smtc_update_metadata(tb.view_of(), ab.view_of(), alb.view_of(), cb.view_of(), duration_secs)
+}
+
+pub fn os_smtc_update_playback(playing: bool, position_secs: f64, duration_secs: f64) needs { YtmSys } {
+    YtmSys.os_smtc_update_playback(if playing { 1 } else { 0 }, position_secs, duration_secs)
+}
+
+pub fn os_smtc_set_stopped() needs { YtmSys } {
+    YtmSys.os_smtc_update_playback(2, 0.0, 0.0)
+}
+
+pub fn os_poll_command() -> Option<OsCommand> needs { YtmSys } {
+    let arg_buf = Vec.filled(1u64, 0.0f64)
+    let cmd = YtmSys.os_poll_command(mut arg_buf.items.slice_mut(0u64, 1u64))
+    let arg = arg_buf[0u64]
+    match cmd {
+        1 => .Some(.Play)
+        2 => .Some(.Pause)
+        3 => .Some(.TogglePlayPause)
+        4 => .Some(.Next)
+        5 => .Some(.Previous)
+        6 => .Some(.Stop)
+        7 => .Some(.SeekSecs { secs: arg })
+        8 => .Some(.SeekRelativeSecs { delta: arg })
+        9 => .Some(.VolumeDelta { delta: arg.to_f32() })
+        10 => .Some(.ToggleMute)
+        11 => .Some(.ShowWindow)
+        12 => .Some(.ToggleWindowVisibility)
+        13 => .Some(.Quit)
+        _ => .None
+    }
+}
+
+pub fn os_poll_wheel() -> Option<WheelEvent> needs { YtmSys } {
+    let buf = Vec.filled(3u64, 0i32)
+    let hit = YtmSys.os_poll_wheel(mut buf.items.slice_mut(0u64, 3u64))
+    if hit != 0 {
+        return .Some(WheelEvent {
+            x_dip: buf[0u64]
+            y_dip: buf[1u64]
+            delta: buf[2u64]
+        })
+    }
+    .None
+}
+
+// ============================================================================
+// Ephemeral WebView2 Google Sign-In Subprocess Wrapper
+// ============================================================================
+
+pub fn auth_webview_run(profile_dir: str) -> i32 needs { YtmSys } {
+    let pb = std.bytes.of_str(profile_dir)
+    YtmSys.auth_webview_run(pb.view_of())
+}

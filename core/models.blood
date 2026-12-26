@@ -1,0 +1,377 @@
+namespace ytm_core;
+
+@derive(Copy, Eq, std.Json)
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+pub fn RepeatMode.cycle(m: RepeatMode) -> RepeatMode {
+    match m {
+        .Off => .All,
+        .All => .One,
+        .One => .Off,
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct AppConfig {
+    pub volume: f32 = 0.75,
+    pub muted: bool = false,
+    pub shuffle: bool = false,
+    pub repeat: RepeatMode = .Off,
+    pub minimize_to_tray: bool = true,
+    pub autoplay_radio: bool = true,
+}
+
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {}
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum LikeStatus {
+    Like,
+    Dislike,
+    Indifferent,
+}
+
+@derive(Eq)
+pub struct Track {
+    pub video_id: str,
+    pub title: str,
+    pub artist: str,
+    pub album: Option<str>,
+    pub album_browse_id: Option<str>,
+    pub artist_browse_id: Option<str>,
+    pub duration_text: str,
+    pub duration_secs: Option<u64>,
+    pub thumbnail_url: str,
+    pub playlist_id: Option<str>,
+    pub like_status: LikeStatus,
+}
+
+pub fn Track.high_res_thumbnail(t: Track) -> str {
+    upscale_ytm_thumbnail(t.thumbnail_url, 544u32)
+}
+
+pub fn Track.card_thumbnail(t: Track) -> str {
+    upscale_ytm_thumbnail(t.thumbnail_url, 256u32)
+}
+
+pub fn Track.thumb_sized(t: Track, size: u32) -> str {
+    upscale_ytm_thumbnail(t.thumbnail_url, size)
+}
+
+@derive(Eq)
+pub enum ItemTarget {
+    Watch {
+        video_id: str,
+        playlist_id: Option<str>,
+    },
+    Browse {
+        browse_id: str,
+    },
+}
+
+pub struct BrowseItem {
+    pub title: str,
+    pub subtitle: str,
+    pub thumbnail_url: str,
+    pub target: ItemTarget,
+    pub track: Option<Track>,
+    pub is_round: bool,
+}
+
+@derive(Copy, Eq)
+pub enum ShelfLayout {
+    TrackList,
+    CardGrid,
+}
+
+pub struct Shelf {
+    pub title: str,
+    pub subtitle: Option<str>,
+    pub layout: ShelfLayout,
+    pub items: Vec<BrowseItem>,
+}
+
+pub struct CollectionDetail {
+    pub browse_id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub description: Option<str>,
+    pub thumbnail_url: str,
+    pub playlist_id: Option<str>,
+    pub tracks: Vec<Track>,
+    pub extra_shelves: Vec<Shelf>,
+}
+
+pub struct UpNextData {
+    pub tracks: Vec<Track>,
+    pub lyrics_browse_id: Option<str>,
+    pub current_like_status: Option<LikeStatus>,
+}
+
+pub struct LyricsData {
+    pub text: str,
+    pub source: Option<str>,
+}
+
+pub struct AccountInfo {
+    pub name: str,
+    pub handle: Option<str>,
+    pub avatar_url: Option<str>,
+}
+
+pub struct AudioStreamInfo {
+    pub video_id: str,
+    pub url: str,
+    pub mime_type: str,
+    pub codec_hint: str,
+    pub bitrate: u32,
+    pub content_length: Option<u64>,
+    pub duration_secs: Option<f64>,
+    pub user_agent: str,
+    pub title: str,
+    pub artist: str,
+    pub thumbnail_url: str,
+}
+
+pub struct AudioCandidate {
+    pub url: Option<str>,
+    pub signature_cipher: Option<str>,
+    pub mime_type: str,
+    pub codec_hint: str,
+    pub bitrate: u32,
+    pub content_length: Option<u64>,
+    pub duration_secs: Option<f64>,
+    pub title: str,
+    pub artist: str,
+    pub thumbnail_url: str,
+}
+
+pub fn AudioCandidate.into_stream_info(
+    move c: AudioCandidate,
+    video_id: str,
+    url: str,
+    user_agent: str,
+) -> AudioStreamInfo {
+    AudioStreamInfo {
+        video_id: video_id.clone(),
+        url: url.clone(),
+        mime_type: move c.mime_type,
+        codec_hint: move c.codec_hint,
+        bitrate: c.bitrate,
+        content_length: c.content_length,
+        duration_secs: c.duration_secs,
+        user_agent: user_agent.clone(),
+        title: move c.title,
+        artist: move c.artist,
+        thumbnail_url: move c.thumbnail_url,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SearchFilter {
+    All,
+    Songs,
+    Videos,
+    Albums,
+    Artists,
+    Playlists,
+}
+
+pub fn SearchFilter.label(f: SearchFilter) -> str {
+    match f {
+        .All => "Top",
+        .Songs => "Songs",
+        .Videos => "Videos",
+        .Albums => "Albums",
+        .Artists => "Artists",
+        .Playlists => "Playlists",
+    }
+}
+
+pub fn SearchFilter.params(f: SearchFilter) -> Option<str> {
+    match f {
+        .All => .None,
+        .Songs => .Some("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"),
+        .Videos => .Some("EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"),
+        .Albums => .Some("EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D"),
+        .Artists => .Some("EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"),
+        .Playlists => .Some("EgWKAQIoAWoKEAkQBRAKEAMQBA%3D%3D"),
+    }
+}
+
+@derive(std.Json)
+pub struct AuthSession {
+    pub cookies: Map<str, str>,
+    pub auth_user: str = "0",
+    pub visitor_id: Option<str> = .None,
+    pub account_name: Option<str> = .None,
+    pub account_email: Option<str> = .None,
+    pub account_avatar: Option<str> = .None,
+}
+
+priv fn compute_sapisidhash(timestamp: u64, sapisid: str, origin: str) -> str {
+    let payload: str = "$timestamp $sapisid $origin"
+    sha1_hex(payload)
+}
+
+pub fn AuthSession.sapisid(s: AuthSession) -> Option<str> {
+    if s.cookies.get_view("__Secure-3PAPISID") is .Some(v) && is_valid_cookie_value(v) {
+        return .Some(v.to_owned())
+    }
+    if s.cookies.get_view("SAPISID") is .Some(v) && is_valid_cookie_value(v) {
+        return .Some(v.to_owned())
+    }
+    if s.cookies.get_view("__Secure-1PAPISID") is .Some(v) && is_valid_cookie_value(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+pub fn AuthSession.is_authenticated(s: AuthSession) -> bool {
+    s.sapisid().is_some()
+}
+
+pub fn AuthSession.validated_auth_user(s: AuthSession) -> str {
+    sanitize_auth_user(s.auth_user)
+}
+
+pub fn AuthSession.cookie_header(s: AuthSession) -> str {
+    let out: str = std.text.with_capacity(256u64)
+    let first: bool = true
+    s.cookies.for_each { k, v =>
+        if is_valid_cookie_name(k) && is_valid_cookie_value(v) {
+            if !first {
+                out.push("; ")
+            }
+            first = false
+            out.push(k)
+            out.push("=")
+            out.push(v)
+        }
+    }
+    out
+}
+
+pub fn AuthSession.authorization_header(
+    s: AuthSession,
+    origin: str,
+    now_secs: u64,
+) -> Option<str> {
+    let .Some(sapisid) = s.sapisid() else { return .None }
+    let out: str = ""
+    let hash_main: str = compute_sapisidhash(now_secs, sapisid, origin)
+    out.push("SAPISIDHASH $now_secs")
+    out.push("_")
+    out.push(hash_main)
+
+    if s.cookies.get_view("__Secure-1PAPISID") is .Some(p1) && is_valid_cookie_value(p1) {
+        let h1: str = compute_sapisidhash(now_secs, p1, origin)
+        out.push(" SAPISID1PHASH $now_secs")
+        out.push("_")
+        out.push(h1)
+    }
+    if s.cookies.get_view("__Secure-3PAPISID") is .Some(p3) && is_valid_cookie_value(p3) {
+        let h3: str = compute_sapisidhash(now_secs, p3, origin)
+        out.push(" SAPISID3PHASH $now_secs")
+        out.push("_")
+        out.push(h3)
+    }
+    .Some(out)
+}
+
+pub fn AuthSession.from_cookie_header(raw: str) -> Result<AuthSession, str> {
+    if has_crlf_or_nul(raw) {
+        return .Err("Cookie header contains invalid line breaks or control characters.")
+    }
+    let cookies: Map<str, str> = Map.new<str, str>()
+    let parts: Vec<str> = raw.split(";")
+    for part in parts {
+        let trimmed: str = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(trimmed.find("=")?) } catch { std.NotFound { .. } => .None }
+        if eq_opt is .Some(eq) {
+            let k_view: view str = trimmed[0u64..eq]
+            let v_view: view str = trimmed[eq + 1u64..trimmed.len()]
+            let key: str = k_view.trim()
+            let val: str = v_view.trim()
+            if !key.is_empty() && !val.is_empty() {
+                if !is_valid_cookie_name(key) {
+                    return .Err("Cookie header contains an invalid cookie name.")
+                }
+                if !is_valid_cookie_value(val) {
+                    return .Err("Cookie header contains an invalid cookie value.")
+                }
+                cookies.insert(move key, move val)
+            }
+        }
+    }
+    let session: AuthSession = AuthSession {
+        cookies: move cookies,
+        auth_user: "0",
+        visitor_id: .None,
+        account_name: .None,
+        account_email: .None,
+        account_avatar: .None,
+    }
+    if !session.is_authenticated() {
+        return .Err("Missing SAPISID / __Secure-3PAPISID cookie. Make sure you are signed into music.youtube.com.")
+    }
+    .Ok(move session)
+}
+
+pub fn AuthSession.from_pairs(pairs: Vec<(str, str)>) -> Result<AuthSession, str> {
+    let cookies: Map<str, str> = Map.new<str, str>()
+    for pair in pairs {
+        let k: str = pair.0.clone()
+        let v: str = pair.1.clone()
+        if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+            return .Err("Captured cookies contain invalid control characters.")
+        }
+        if !k.is_empty() && !v.is_empty() {
+            if !is_valid_cookie_name(k) || !is_valid_cookie_value(v) {
+                return .Err("Captured cookies contain an invalid cookie name or value.")
+            }
+            cookies.insert(move k, move v)
+        }
+    }
+    let session: AuthSession = AuthSession {
+        cookies: move cookies,
+        auth_user: "0",
+        visitor_id: .None,
+        account_name: .None,
+        account_email: .None,
+        account_avatar: .None,
+    }
+    if !session.is_authenticated() {
+        return .Err("Google sign-in did not yield a SAPISID session cookie.")
+    }
+    .Ok(move session)
+}
+
+@derive(Copy, Eq)
+pub enum NavPage {
+    Home,
+    Explore,
+    Library,
+    LikedSongs,
+    Search,
+    Collection,
+}
+
+@derive(Copy, Eq)
+pub enum DrawerTab {
+    Queue,
+    Lyrics,
+}
+
+@derive(Eq)
+pub struct ParseError {
+    pub message: str,
+}

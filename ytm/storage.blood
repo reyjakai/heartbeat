@@ -1,0 +1,391 @@
+namespace ytm_client
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } {
+    if !file_exists(path) {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_bytes_best_effort(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Recursively deletes a directory and all its contents in pure Blood.
+pub fn remove_dir_recursive(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !file_exists(path) {
+        return true
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if entries_opt is .Some(entries) {
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue
+            }
+            let child: str = join_path(path, entry.name)
+            match entry.kind {
+                .Dir => {
+                    let _ = remove_dir_recursive(child)
+                }
+                _ => {
+                    let _ = remove_if_exists(child)
+                }
+            }
+        }
+    }
+    let removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if removed {
+        return true
+    }
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn clean_auth_dirs_in(base_dir: str) needs { std.sys.Fs } {
+    if base_dir.is_empty() || !file_exists(base_dir) {
+        return
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(base_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return
+    }
+    for entry in entries {
+        if entry.name == "auth_webview_tmp" || entry.name.starts_with("auth_webview_") {
+            let full: str = join_path(base_dir, entry.name)
+            let _ = remove_dir_recursive(full)
+        }
+    }
+}
+
+/// Returns `%LOCALAPPDATA%\heartbeat`, creating the directory if needed.
+/// Returns `.None` if `LocalAppData` cannot be resolved (never falls back to CWD `.`).
+pub fn app_data_dir() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(base) = ytm_native.local_appdata() else {
+        return .None
+    }
+    if base.is_empty() {
+        return .None
+    }
+    let dir: str = join_path(base, "heartbeat")
+    let _ = ensure_dir(dir)
+    .Some(move dir)
+}
+
+priv fn legacy_ytm_blood_dir() -> Option<str> needs { ytm_native.YtmSys } {
+    let .Some(base) = ytm_native.local_appdata() else {
+        return .None
+    }
+    if base.is_empty() {
+        return .None
+    }
+    .Some(join_path(base, "ytm-blood"))
+}
+
+/// Returns `%LOCALAPPDATA%\ytm-rs` (for seamless one-time DPAPI session import).
+pub fn rs_data_dir() -> Option<str> needs { ytm_native.YtmSys } {
+    let .Some(base) = ytm_native.local_appdata() else {
+        return .None
+    }
+    if base.is_empty() {
+        return .None
+    }
+    .Some(join_path(base, "ytm-rs"))
+}
+
+/// Returns `%LOCALAPPDATA%\heartbeat\cache\art`, creating it if needed.
+pub fn art_cache_dir() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(app_dir) = app_data_dir() else {
+        return .None
+    }
+    let cache: str = join_path(app_dir, "cache")
+    let dir: str = join_path(cache, "art")
+    let _ = ensure_dir(dir)
+    .Some(move dir)
+}
+
+/// Returns a unique per-launch `%LOCALAPPDATA%\heartbeat\auth_webview_<ts>` profile directory.
+pub fn auth_webview_profile_dir() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(app_dir) = app_data_dir() else {
+        return .None
+    }
+    let ts: u64 = ytm_native.unix_secs()
+    let dir: str = join_path(app_dir, "auth_webview_$ts")
+    let _ = ensure_dir(dir)
+    .Some(move dir)
+}
+
+/// Recursively deletes any stale `auth_webview_tmp` or `auth_webview_*` directories
+/// in `%LOCALAPPDATA%\heartbeat` and legacy `%LOCALAPPDATA%\ytm-blood`.
+pub fn cleanup_stale_auth_webview_dirs() needs { ytm_native.YtmSys, std.sys.Fs } {
+    if app_data_dir() is .Some(dir) {
+        clean_auth_dirs_in(dir)
+    }
+    if legacy_ytm_blood_dir() is .Some(old_dir) {
+        clean_auth_dirs_in(old_dir)
+    }
+}
+
+/// Returns `%LOCALAPPDATA%\heartbeat\config.json`.
+pub fn config_path() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(app_dir) = app_data_dir() else { return .None }
+    .Some(join_path(app_dir, "config.json"))
+}
+
+/// Returns `%LOCALAPPDATA%\heartbeat\session.bin`.
+pub fn session_path() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(app_dir) = app_data_dir() else { return .None }
+    .Some(join_path(app_dir, "session.bin"))
+}
+
+/// Returns `%LOCALAPPDATA%\heartbeat\.signed_out`.
+pub fn signed_out_marker_path() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(app_dir) = app_data_dir() else { return .None }
+    .Some(join_path(app_dir, ".signed_out"))
+}
+
+priv fn legacy_ytm_blood_session_path() -> Option<str> needs { ytm_native.YtmSys } {
+    let .Some(dir) = legacy_ytm_blood_dir() else { return .None }
+    .Some(join_path(dir, "session.bin"))
+}
+
+priv fn rs_session_path() -> Option<str> needs { ytm_native.YtmSys } {
+    let .Some(dir) = rs_data_dir() else { return .None }
+    .Some(join_path(dir, "session.bin"))
+}
+
+/// Loads `config.json` from `%LOCALAPPDATA%\heartbeat\config.json`, falling back to `AppConfig.default()`.
+pub fn load_config() -> ytm_core.AppConfig needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(path) = config_path() else {
+        return ytm_core.AppConfig.default()
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return ytm_core.AppConfig.default()
+    }
+    try {
+        std.json.decode<ytm_core.AppConfig>(text)?
+    } catch {
+        std.json.Bad { .. } => ytm_core.AppConfig.default()
+    }
+}
+
+/// Saves `cfg` as pretty-printed JSON to `%LOCALAPPDATA%\heartbeat\config.json`.
+pub fn save_config(cfg: ytm_core.AppConfig) needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(path) = config_path() else {
+        return
+    }
+    let raw: str = std.json.encode<ytm_core.AppConfig>(cfg)
+    let pretty: str = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw.clone()
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(pretty)
+    let _ = write_bytes_best_effort(path, bytes)
+}
+
+priv fn decode_dpapi_session_file(path: str) -> Option<ytm_core.AuthSession> needs { ytm_native.YtmSys, std.sys.Fs } {
+    if !file_exists(path) {
+        return .None
+    }
+    let data_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(data) = data_opt else {
+        return .None
+    }
+    if data.is_empty() {
+        return .None
+    }
+    let .Some(plain) = ytm_native.dpapi_unprotect(data.view_of()) else {
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8(plain)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    let sess_opt: Option<ytm_core.AuthSession> = try {
+        .Some(std.json.decode<ytm_core.AuthSession>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(sess) = sess_opt else {
+        return .None
+    }
+    if sess.is_authenticated() {
+        .Some(move sess)
+    } else {
+        .None
+    }
+}
+
+/// Loads a Windows DPAPI-encrypted `AuthSession`.
+/// Checks `%LOCALAPPDATA%\heartbeat\session.bin` first; if absent and `.signed_out`
+/// does not exist, performs a seamless one-time import from `ytm-blood\session.bin`
+/// or `ytm-rs\session.bin`.
+pub fn load_session() -> Option<ytm_core.AuthSession> needs { ytm_native.YtmSys, std.sys.Fs } {
+    if session_path() is .Some(sp) {
+        if decode_dpapi_session_file(sp) is .Some(sess) {
+            return .Some(move sess)
+        }
+    }
+    let signed_out: bool = if signed_out_marker_path() is .Some(mp) {
+        file_exists(mp)
+    } else {
+        false
+    }
+    if !signed_out {
+        if legacy_ytm_blood_session_path() is .Some(old_sp) {
+            if decode_dpapi_session_file(old_sp) is .Some(old_sess) {
+                let _ = save_session(old_sess)
+                return .Some(move old_sess)
+            }
+        }
+        if rs_session_path() is .Some(rs_sp) {
+            if decode_dpapi_session_file(rs_sp) is .Some(rs_sess) {
+                let _ = save_session(rs_sess)
+                return .Some(move rs_sess)
+            }
+        }
+    }
+    .None
+}
+
+/// Encrypts `sess` with Windows DPAPI and saves it to `%LOCALAPPDATA%\heartbeat\session.bin`.
+/// Removes any `.signed_out` marker so future startups use the saved session.
+pub fn save_session(sess: ytm_core.AuthSession) -> Result<(), str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(path) = session_path() else {
+        return .Err("Could not resolve Windows LocalAppData directory")
+    }
+    if signed_out_marker_path() is .Some(mp) {
+        let _ = remove_if_exists(mp)
+    }
+    let json: str = std.json.encode<ytm_core.AuthSession>(sess)
+    let plain: Vec<u8> = std.bytes.of_str(json)
+    let .Some(protected) = ytm_native.dpapi_protect(plain.view_of()) else {
+        return .Err("Windows DPAPI CryptProtectData failed")
+    }
+    try {
+        std.sys.Fs.write(path, protected)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to write encrypted session file")
+    }
+}
+
+/// Clears `%LOCALAPPDATA%\heartbeat\session.bin`, writes `.signed_out` marker,
+/// and recursively removes any stale `auth_webview_*` WebView2 profile directories.
+pub fn clear_saved_session() needs { ytm_native.YtmSys, std.sys.Fs } {
+    if session_path() is .Some(sp) {
+        let _ = remove_if_exists(sp)
+    }
+    if signed_out_marker_path() is .Some(mp) {
+        let empty: Vec<u8> = []
+        let _ = write_bytes_best_effort(mp, empty)
+    }
+    cleanup_stale_auth_webview_dirs()
+}
+
+/// Computes the deterministic SHA-1 disk cache path for an artwork URL.
+pub fn artwork_cache_path(url: str) -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(dir) = art_cache_dir() else {
+        return .None
+    }
+    let url_bytes: Vec<u8> = std.bytes.of_str(url)
+    let key: str = ytm_core.sha1_hex(url_bytes.view_of())
+    .Some(join_path(dir, "$key.img"))
+}
+
+/// Loads album art bytes from the persistent SHA-1 disk cache, fetching over HTTPS on cache miss.
+/// Enforces `ytm_core.is_trusted_media_url` allowlist before any network request.
+pub fn fetch_artwork_bytes(url: str) -> Option<Vec<u8>> needs { ytm_native.YtmSys, std.sys.Fs } {
+    if url.is_empty() || !ytm_core.is_trusted_media_url(url) {
+        return .None
+    }
+    let cache_path_opt: Option<str> = artwork_cache_path(url)
+    if cache_path_opt is .Some(cache_path) && file_exists(cache_path) {
+        let cached_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(cache_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if cached_opt is .Some(bytes) && !bytes.is_empty() {
+            return .Some(move bytes)
+        }
+    }
+
+    let empty_body: Vec<u8> = []
+    let resp: ytm_native.HttpResponse = ytm_native.http_send(
+        "GET",
+        url,
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n",
+        empty_body.view_of(),
+    )
+    let max_art_bytes: u64 = 8u64 * 1024u64 * 1024u64
+    if resp.status >= 200 && resp.status < 300 && !resp.body.is_empty() && resp.body.len() < max_art_bytes {
+        if cache_path_opt is .Some(cache_path) {
+            let _ = write_bytes_best_effort(cache_path, resp.body)
+        }
+        return .Some(move resp.body)
+    }
+    .None
+}

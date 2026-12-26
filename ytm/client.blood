@@ -1,0 +1,632 @@
+namespace ytm_client
+
+pub const YTM_ORIGIN: str = "https://music.youtube.com"
+pub const WEB_UA: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+pub const ANDROID_VR_UA: str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+pub const IOS_UA: str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+pub const CLIENT_VERSION: str = "1.20261201.01.00"
+pub const STREAM_CACHE_TTL_SECS: u64 = 1200u64
+pub const STREAM_CACHE_MAX_ENTRIES: u64 = 64u64
+
+pub struct CachedStream {
+    pub info: ytm_core.AudioStreamInfo,
+    pub cached_at_secs: u64,
+}
+
+pub struct YtmClient {
+    pub session: Option<ytm_core.AuthSession>,
+    pub visitor_data: Option<str>,
+    pub cipher_sts: Option<u64>,
+    pub stream_cache: Map<str, CachedStream>,
+}
+
+priv fn sanitize_visitor_id(opt: Option<str>) -> Option<str> {
+    if opt is .Some(vd) {
+        if !vd.is_empty() && !ytm_core.has_crlf_or_nul(vd) && !ytm_core.has_control_char(vd) {
+            return .Some(vd.clone())
+        }
+    }
+    .None
+}
+
+pub fn YtmClient.new(session: Option<ytm_core.AuthSession>) -> YtmClient {
+    let vd: Option<str> = if session is .Some(s) {
+        sanitize_visitor_id(s.visitor_id)
+    } else {
+        .None
+    }
+    YtmClient {
+        session: session.clone(),
+        visitor_data: move vd,
+        cipher_sts: .None,
+        stream_cache: Map.new<str, CachedStream>(),
+    }
+}
+
+pub fn YtmClient.is_authenticated(c: YtmClient) -> bool {
+    if c.session is .Some(s) {
+        s.is_authenticated()
+    } else {
+        false
+    }
+}
+
+pub fn YtmClient.set_session(mut c: YtmClient, session: Option<ytm_core.AuthSession>) {
+    let vd: Option<str> = if session is .Some(s) {
+        sanitize_visitor_id(s.visitor_id)
+    } else {
+        .None
+    }
+    c.session = session.clone()
+    if vd.is_some() {
+        c.visitor_data = move vd
+    }
+    c.stream_cache = Map.new<str, CachedStream>()
+}
+
+priv fn decode_response_utf8(body: Vec<u8>) -> str {
+    try {
+        std.text.from_utf8(body)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(body.view_of())
+    }
+}
+
+priv fn http_get_text(url: str, ua: str) -> Result<str, str> needs { ytm_native.YtmSys } {
+    if !url.starts_with("https://") || ytm_core.has_crlf_or_nul(url) || ytm_core.has_crlf_or_nul(ua) {
+        return .Err("Refusing untrusted or malformed HTTPS request URL")
+    }
+    let empty_body: Vec<u8> = []
+    let headers: str = "User-Agent: $ua\r\n"
+    let resp: ytm_native.HttpResponse = ytm_native.http_send("GET", url, headers, empty_body.view_of())
+    if resp.status == 0 {
+        return .Err("Network error fetching $url")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err("HTTP ${resp.status} fetching $url")
+    }
+    let text: str = decode_response_utf8(resp.body)
+    if text.is_empty() {
+        return .Err("Empty or non-UTF8 response from $url")
+    }
+    .Ok(move text)
+}
+
+/// Ensures the embedded QuickJS `base.js` cipher solver is initialized and returns its `sts`.
+pub fn YtmClient.ensure_cipher(mut c: YtmClient) -> Result<u64, str> needs { ytm_native.YtmSys } {
+    if ytm_native.cipher_is_ready() {
+        if c.cipher_sts is .Some(sts) {
+            return .Ok(sts)
+        }
+    }
+
+    let iframe_js: str = http_get_text("https://www.youtube.com/iframe_api", WEB_UA)?
+    let .Some(hash) = ytm_core.extract_player_hash(iframe_js) else {
+        return .Err("Could not locate YouTube player hash in iframe_api")
+    }
+
+    let base_url: str = "https://www.youtube.com/s/player/$hash/player_ias.vflset/en_US/base.js"
+    let base_js: str = http_get_text(base_url, WEB_UA)?
+
+    let .Some(sts) = ytm_core.extract_sts(base_js) else {
+        return .Err("Could not locate signatureTimestamp in base.js")
+    }
+    let .Some(ka_name) = ytm_core.extract_ka_fn_name(base_js) else {
+        return .Err("Could not locate signature resolver in base.js")
+    }
+    let .Some(patched_js) = ytm_core.build_patched_player_js(base_js, ka_name) else {
+        return .Err("Unexpected base.js IIFE wrapper format")
+    }
+
+    if !ytm_native.cipher_init(patched_js) {
+        let err: str = ytm_native.cipher_last_error()
+        return .Err("QuickJS cipher init failed: $err")
+    }
+
+    c.cipher_sts = .Some(sts)
+    .Ok(sts)
+}
+
+/// Pre-warms the QuickJS `base.js` cipher solver so the first track starts instantly.
+pub fn YtmClient.warm_up_cipher(mut c: YtmClient) needs { ytm_native.YtmSys } {
+    let _ = c.ensure_cipher()
+}
+
+priv fn build_web_remix_context(visitor_data: Option<str>) -> str {
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{\"client\":{\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"")
+    out.push(CLIENT_VERSION)
+    out.push("\",\"hl\":\"en\",\"gl\":\"US\"")
+    if visitor_data is .Some(vd) && !vd.is_empty() {
+        out.push(",\"visitorData\":")
+        out.push(ytm_core.json_quote(vd))
+    }
+    out.push("},\"user\":{\"lockedSafetyMode\":false}}")
+    out
+}
+
+priv fn build_web_remix_headers(c: YtmClient) -> str needs { ytm_native.YtmSys } {
+    let h: str = std.text.with_capacity(512u64)
+    h.push("Content-Type: application/json\r\n")
+    h.push("User-Agent: ")
+    h.push(WEB_UA)
+    h.push("\r\n")
+    h.push("Origin: ")
+    h.push(YTM_ORIGIN)
+    h.push("\r\n")
+    h.push("Referer: https://music.youtube.com/\r\n")
+    h.push("X-Origin: ")
+    h.push(YTM_ORIGIN)
+    h.push("\r\n")
+    h.push("X-YouTube-Client-Name: 67\r\n")
+    h.push("X-YouTube-Client-Version: ")
+    h.push(CLIENT_VERSION)
+    h.push("\r\n")
+
+    if c.visitor_data is .Some(vd) && !vd.is_empty() && !ytm_core.has_crlf_or_nul(vd) && !ytm_core.has_control_char(vd) {
+        h.push("X-Goog-Visitor-Id: ")
+        h.push(vd)
+        h.push("\r\n")
+    }
+
+    if c.session is .Some(sess) && sess.is_authenticated() {
+        let cookies: str = sess.cookie_header()
+        if !cookies.is_empty() {
+            h.push("Cookie: ")
+            h.push(cookies)
+            h.push("\r\n")
+        }
+        let now_secs: u64 = ytm_native.unix_secs()
+        if sess.authorization_header(YTM_ORIGIN, now_secs) is .Some(auth) {
+            h.push("Authorization: ")
+            h.push(auth)
+            h.push("\r\n")
+        }
+        h.push("X-Goog-AuthUser: ")
+        h.push(sess.validated_auth_user())
+        h.push("\r\n")
+    }
+
+    h
+}
+
+priv fn strip_outer_braces(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.len() >= 2u64 && trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let inner_view: view str = trimmed[1u64..trimmed.len() - 1u64]
+        return inner_view.trim()
+    }
+    trimmed
+}
+
+/// Executes an authenticated or anonymous `WEB_REMIX` InnerTube POST request.
+pub fn YtmClient.post_innertube(
+    mut c: YtmClient,
+    endpoint: str,
+    extra_fields_json: str,
+) -> Result<str, str> needs { ytm_native.YtmSys } {
+    let ctx_json: str = build_web_remix_context(c.visitor_data)
+    let extra: str = strip_outer_braces(extra_fields_json)
+    let body: str = std.text.with_capacity(ctx_json.len() + extra.len() + 32u64)
+    body.push("{\"context\":")
+    body.push(ctx_json)
+    if !extra.is_empty() {
+        body.push(",")
+        body.push(extra)
+    }
+    body.push("}")
+
+    let headers: str = build_web_remix_headers(c)
+    let url: str = "$YTM_ORIGIN/youtubei/v1/$endpoint?prettyPrint=false"
+    let resp: ytm_native.HttpResponse = ytm_native.http_send_text("POST", url, headers, body)
+
+    if resp.status == 0 {
+        return .Err("InnerTube POST $endpoint failed (network error)")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err("YouTube Music returned HTTP ${resp.status} for $endpoint")
+    }
+
+    let text: str = decode_response_utf8(resp.body)
+    if text.is_empty() {
+        return .Err("Invalid or empty UTF-8 JSON response from $endpoint")
+    }
+
+    if c.visitor_data.is_none() {
+        if ytm_core.extract_visitor_data(text) is .Some(vd) {
+            c.visitor_data = .Some(move vd)
+        }
+    }
+
+    .Ok(move text)
+}
+
+/// 1. Fetches the Home feed shelves (`FEmusic_home`).
+pub fn YtmClient.fetch_home(mut c: YtmClient) -> Result<Vec<ytm_core.Shelf>, str> needs { ytm_native.YtmSys } {
+    let json: str = c.post_innertube("browse", "\"browseId\":\"FEmusic_home\"")?
+    .Ok(ytm_core.parse_browse_shelves(json))
+}
+
+/// 2. Fetches the Explore feed shelves (`FEmusic_explore`).
+pub fn YtmClient.fetch_explore(mut c: YtmClient) -> Result<Vec<ytm_core.Shelf>, str> needs { ytm_native.YtmSys } {
+    let json: str = c.post_innertube("browse", "\"browseId\":\"FEmusic_explore\"")?
+    .Ok(ytm_core.parse_browse_shelves(json))
+}
+
+priv fn append_library_section(
+    mut c: YtmClient,
+    browse_id: str,
+    fallback_title: str,
+    mut all: Vec<ytm_core.Shelf>,
+) needs { ytm_native.YtmSys } {
+    let bid_q: str = ytm_core.json_quote(browse_id)
+    if c.post_innertube("browse", "\"browseId\":$bid_q") is .Ok(json) {
+        let shelves: Vec<ytm_core.Shelf> = ytm_core.parse_browse_shelves(json)
+        for s in move shelves {
+            let renamed: ytm_core.Shelf = if s.title == "Library" || s.title == "Tracks" {
+                ytm_core.Shelf {
+                    title: fallback_title.clone(),
+                    subtitle: move s.subtitle,
+                    layout: s.layout,
+                    items: move s.items,
+                }
+            } else {
+                move s
+            }
+            all.push(move renamed)
+        }
+    }
+}
+
+/// 3. Fetches the user's Library (Playlists, Saved Albums, Listening History).
+pub fn YtmClient.fetch_library(mut c: YtmClient) -> Result<Vec<ytm_core.Shelf>, str> needs { ytm_native.YtmSys } {
+    let all: Vec<ytm_core.Shelf> = Vec.new<ytm_core.Shelf>()
+    append_library_section(mut c, "FEmusic_liked_playlists", "Your Playlists", mut all)
+    append_library_section(mut c, "FEmusic_liked_albums", "Saved Albums", mut all)
+    append_library_section(mut c, "FEmusic_history", "Listening History", mut all)
+    .Ok(move all)
+}
+
+/// 4. Fetches the user's Liked Songs playlist (`VLLM`).
+pub fn YtmClient.fetch_liked_songs(mut c: YtmClient) -> Result<ytm_core.CollectionDetail, str> needs { ytm_native.YtmSys } {
+    c.fetch_collection("VLLM")
+}
+
+/// 5. Fetches an Album, Playlist, Liked Songs, or Artist detail page.
+pub fn YtmClient.fetch_collection(
+    mut c: YtmClient,
+    browse_id: str,
+) -> Result<ytm_core.CollectionDetail, str> needs { ytm_native.YtmSys } {
+    let bid_q: str = ytm_core.json_quote(browse_id)
+    let json: str = c.post_innertube("browse", "\"browseId\":$bid_q")?
+    .Ok(ytm_core.parse_collection_detail(json, browse_id))
+}
+
+/// 6. Searches YouTube Music with an optional `SearchFilter`.
+pub fn YtmClient.search(
+    mut c: YtmClient,
+    query: str,
+    filter: ytm_core.SearchFilter,
+) -> Result<Vec<ytm_core.Shelf>, str> needs { ytm_native.YtmSys } {
+    let q_q: str = ytm_core.json_quote(query)
+    let extra: str = if filter.params() is .Some(params) {
+        let p_q: str = ytm_core.json_quote(params)
+        "\"query\":$q_q,\"params\":$p_q"
+    } else {
+        "\"query\":$q_q"
+    }
+    let json: str = c.post_innertube("search", extra)?
+    .Ok(ytm_core.parse_search_shelves(json))
+}
+
+/// 7. Fetches the Up Next queue and Lyrics browse ID via `next`.
+pub fn YtmClient.fetch_up_next(
+    mut c: YtmClient,
+    video_id: str,
+    playlist_id: Option<str>,
+) -> Result<ytm_core.UpNextData, str> needs { ytm_native.YtmSys } {
+    let vid_q: str = ytm_core.json_quote(video_id)
+    let eff_pid: str = if playlist_id is .Some(pid) && !pid.is_empty() {
+        pid.clone()
+    } else {
+        "RDAMVM$video_id"
+    }
+    let pid_q: str = ytm_core.json_quote(eff_pid)
+    let extra: str = "\"videoId\":$vid_q,\"playlistId\":$pid_q,\"enablePersistentPlaylistPanel\":true,\"isAudioOnly\":true,\"tunerSettingValue\":\"AUTOMIX_SETTING_NORMAL\""
+    let json: str = c.post_innertube("next", extra)?
+    .Ok(ytm_core.parse_up_next(json))
+}
+
+/// 8. Fetches timed/plain lyrics for a lyrics browse ID.
+pub fn YtmClient.fetch_lyrics(
+    mut c: YtmClient,
+    lyrics_browse_id: str,
+) -> Result<Option<ytm_core.LyricsData>, str> needs { ytm_native.YtmSys } {
+    let bid_q: str = ytm_core.json_quote(lyrics_browse_id)
+    let json: str = c.post_innertube("browse", "\"browseId\":$bid_q")?
+    .Ok(ytm_core.parse_lyrics(json))
+}
+
+/// 9. Updates the user's like/dislike status for a video ID.
+pub fn YtmClient.set_like_status(
+    mut c: YtmClient,
+    video_id: str,
+    status: ytm_core.LikeStatus,
+) -> Result<(), str> needs { ytm_native.YtmSys } {
+    if !c.is_authenticated() {
+        return .Err("Sign in to your Google account to like tracks.")
+    }
+    let endpoint: str = match status {
+        .Like => "like/like",
+        .Dislike => "like/dislike",
+        .Indifferent => "like/removelike",
+    }
+    let vid_q: str = ytm_core.json_quote(video_id)
+    let _ = c.post_innertube(endpoint, "\"target\":{\"videoId\":$vid_q}")?
+    .Ok(())
+}
+
+/// 10. Fetches the signed-in Google account profile metadata (`account/account_menu`).
+pub fn YtmClient.fetch_account_info(
+    mut c: YtmClient,
+) -> Result<Option<ytm_core.AccountInfo>, str> needs { ytm_native.YtmSys } {
+    if !c.is_authenticated() {
+        return .Ok(.None)
+    }
+    let json: str = c.post_innertube("account/account_menu", "\"deviceTheme\":\"DEVICE_THEME_SUPPORTED\"")?
+    .Ok(ytm_core.parse_account_info(json))
+}
+
+priv fn cache_resolved_stream(mut c: YtmClient, video_id: str, info: ytm_core.AudioStreamInfo) needs { ytm_native.YtmSys } {
+    let now: u64 = ytm_native.unix_secs()
+    if c.stream_cache.len() >= STREAM_CACHE_MAX_ENTRIES && c.stream_cache.get_view(video_id).is_none() {
+        let expired: Vec<str> = Vec.new<str>()
+        c.stream_cache.for_each { k, entry =>
+            if now < entry.cached_at_secs || (now - entry.cached_at_secs) >= STREAM_CACHE_TTL_SECS {
+                expired.push(k.clone())
+            }
+        }
+        for k in expired {
+            let _ = c.stream_cache.remove(k)
+        }
+        while c.stream_cache.len() >= STREAM_CACHE_MAX_ENTRIES {
+            let oldest_key: str = ""
+            let oldest_ts: u64 = std.u64.MAX
+            let found: bool = false
+            c.stream_cache.for_each { k, entry =>
+                if !found || entry.cached_at_secs < oldest_ts {
+                    found = true
+                    oldest_ts = entry.cached_at_secs
+                    oldest_key = k.clone()
+                }
+            }
+            if !found {
+                break
+            }
+            if c.stream_cache.remove(oldest_key).is_none() {
+                break
+            }
+        }
+    }
+    c.stream_cache.insert(
+        video_id.clone(),
+        CachedStream {
+            info: info.clone(),
+            cached_at_secs: now,
+        },
+    )
+}
+
+priv fn finalize_web_remix_candidate(
+    move candidate: ytm_core.AudioCandidate,
+    video_id: str,
+) -> Result<ytm_core.AudioStreamInfo, str> needs { ytm_native.YtmSys } {
+    let final_url: str = if candidate.signature_cipher is .Some(sig_cipher) {
+        let params: Map<str, str> = ytm_core.parse_form_urlencoded(sig_cipher)
+        let raw_url: str = if params.get_view("url") is .Some(u) { u.to_owned() } else { "" }
+        if raw_url.is_empty() {
+            return .Err("signatureCipher missing url parameter")
+        }
+        let sp: str = if params.get_view("sp") is .Some(p) && !p.is_empty() {
+            p.to_owned()
+        } else {
+            "sig"
+        }
+        let s: str = if params.get_view("s") is .Some(sv) { sv.to_owned() } else { "" }
+        let .Some(resolved) = ytm_native.cipher_resolve(raw_url, sp, s) else {
+            let err: str = ytm_native.cipher_last_error()
+            return .Err("deciphering WEB_REMIX signatureCipher failed: $err")
+        }
+        move resolved
+    } else if candidate.url is .Some(raw_url) {
+        if ytm_native.cipher_resolve(raw_url, "", "") is .Some(resolved) {
+            move resolved
+        } else {
+            raw_url.clone()
+        }
+    } else {
+        return .Err("WEB_REMIX returned no stream URL or signatureCipher")
+    }
+
+    if !ytm_core.is_trusted_audio_stream_url(final_url) {
+        return .Err("Refusing untrusted audio stream URL host from WEB_REMIX")
+    }
+    .Ok(ytm_core.AudioCandidate.into_stream_info(move candidate, video_id, final_url, WEB_UA))
+}
+
+priv fn fetch_player_web_remix(
+    mut c: YtmClient,
+    video_id: str,
+) -> Result<ytm_core.AudioStreamInfo, str> needs { ytm_native.YtmSys } {
+    let sts: u64 = c.ensure_cipher()?
+    let vid_q: str = ytm_core.json_quote(video_id)
+    let extra: str = "\"videoId\":$vid_q,\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\",\"signatureTimestamp\":$sts}},\"contentCheckOk\":true,\"racyCheckOk\":true"
+
+    let json: str = c.post_innertube("player", extra)?
+    let candidate: ytm_core.AudioCandidate = ytm_core.pick_best_audio_candidate(json)?
+    finalize_web_remix_candidate(move candidate, video_id)
+}
+
+priv fn fetch_player_android_vr(video_id: str) -> Result<ytm_core.AudioStreamInfo, str> needs { ytm_native.YtmSys } {
+    let vid_q: str = ytm_core.json_quote(video_id)
+    let body: str = "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":$vid_q,\"contentCheckOk\":true,\"racyCheckOk\":true}"
+    let headers: str = "Content-Type: application/json\r\nUser-Agent: $ANDROID_VR_UA\r\n"
+    let resp: ytm_native.HttpResponse = ytm_native.http_send_text(
+        "POST",
+        "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+        headers,
+        body,
+    )
+    if resp.status == 0 {
+        return .Err("ANDROID_VR player network error")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err("ANDROID_VR player returned HTTP ${resp.status}")
+    }
+    let json: str = decode_response_utf8(resp.body)
+    let candidate: ytm_core.AudioCandidate = ytm_core.pick_best_audio_candidate(json)?
+    let .Some(direct_url) = candidate.url.clone() else {
+        return .Err("ANDROID_VR returned no direct audio URL")
+    }
+    if !ytm_core.is_trusted_audio_stream_url(direct_url) {
+        return .Err("Refusing untrusted audio stream URL host from ANDROID_VR")
+    }
+    .Ok(ytm_core.AudioCandidate.into_stream_info(move candidate, video_id, direct_url, ANDROID_VR_UA))
+}
+
+priv fn fetch_player_ios(video_id: str) -> Result<ytm_core.AudioStreamInfo, str> needs { ytm_native.YtmSys } {
+    let vid_q: str = ytm_core.json_quote(video_id)
+    let body: str = "{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":$vid_q,\"contentCheckOk\":true,\"racyCheckOk\":true}"
+    let headers: str = "Content-Type: application/json\r\nUser-Agent: $IOS_UA\r\n"
+    let resp: ytm_native.HttpResponse = ytm_native.http_send_text(
+        "POST",
+        "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+        headers,
+        body,
+    )
+    if resp.status == 0 {
+        return .Err("IOS player network error")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err("IOS player returned HTTP ${resp.status}")
+    }
+    let json: str = decode_response_utf8(resp.body)
+    let candidate: ytm_core.AudioCandidate = ytm_core.pick_best_audio_candidate(json)?
+    let .Some(direct_url) = candidate.url.clone() else {
+        return .Err("IOS returned no direct audio URL")
+    }
+    if !ytm_core.is_trusted_audio_stream_url(direct_url) {
+        return .Err("Refusing untrusted audio stream URL host from IOS")
+    }
+    .Ok(ytm_core.AudioCandidate.into_stream_info(move candidate, video_id, direct_url, IOS_UA))
+}
+
+/// Resolves an AAC fMP4 (`audio/mp4; codecs="mp4a.*"`, e.g. itag 140) stream for `video_id`.
+pub fn YtmClient.resolve_aac_audio_stream(
+    mut c: YtmClient,
+    video_id: str,
+) -> Result<ytm_core.AudioStreamInfo, str> needs { ytm_native.YtmSys } {
+    let sts: u64 = c.ensure_cipher()?
+    let vid_q: str = ytm_core.json_quote(video_id)
+    let extra: str = "\"videoId\":$vid_q,\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\",\"signatureTimestamp\":$sts}},\"contentCheckOk\":true,\"racyCheckOk\":true"
+    if c.post_innertube("player", extra) is .Ok(json) {
+        if ytm_core.pick_best_aac_candidate(json) is .Ok(candidate) {
+            if finalize_web_remix_candidate(move candidate, video_id) is .Ok(info) {
+                return .Ok(move info)
+            }
+        }
+    }
+
+    let body: str = "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":$vid_q,\"contentCheckOk\":true,\"racyCheckOk\":true}"
+    let headers: str = "Content-Type: application/json\r\nUser-Agent: $ANDROID_VR_UA\r\n"
+    let resp: ytm_native.HttpResponse = ytm_native.http_send_text(
+        "POST",
+        "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+        headers,
+        body,
+    )
+    if resp.status >= 200 && resp.status < 300 {
+        let json: str = decode_response_utf8(resp.body)
+        let candidate: ytm_core.AudioCandidate = ytm_core.pick_best_aac_candidate(json)?
+        let .Some(direct_url) = candidate.url.clone() else {
+            return .Err("ANDROID_VR returned no direct AAC URL")
+        }
+        if !ytm_core.is_trusted_audio_stream_url(direct_url) {
+            return .Err("Refusing untrusted AAC stream URL host")
+        }
+        return .Ok(ytm_core.AudioCandidate.into_stream_info(move candidate, video_id, direct_url, ANDROID_VR_UA))
+    }
+    .Err("Failed to resolve AAC audio stream for $video_id")
+}
+
+/// 11. Resolves a direct, uncapped, highest-bitrate audio stream URL with 20-minute cache
+/// and 4-tier fallback matching `ytm-rs`:
+/// 1) Authenticated `WEB_REMIX` + QuickJS decipher
+/// 2) `ANDROID_VR` direct URL
+/// 3) Unauthenticated `WEB_REMIX` + QuickJS decipher
+/// 4) `IOS` direct URL
+pub fn YtmClient.resolve_audio_stream(
+    mut c: YtmClient,
+    video_id: str,
+) -> Result<ytm_core.AudioStreamInfo, str> needs { ytm_native.YtmSys } {
+    let now: u64 = ytm_native.unix_secs()
+    if c.stream_cache.get_view(video_id) is .Some(cached) {
+        if now >= cached.cached_at_secs && (now - cached.cached_at_secs) < STREAM_CACHE_TTL_SECS {
+            return .Ok(cached.info.clone())
+        }
+    }
+
+    let errs: Vec<str> = Vec.new<str>()
+    let authed: bool = c.is_authenticated()
+
+    // Tier 1 (if authenticated): WEB_REMIX + QuickJS cipher
+    if authed {
+        match fetch_player_web_remix(mut c, video_id) {
+            .Ok(info) => {
+                cache_resolved_stream(mut c, video_id, info)
+                return .Ok(move info)
+            },
+            .Err(e) => {
+                errs.push("WEB_REMIX: $e")
+            },
+        }
+    }
+
+    // Tier 2: ANDROID_VR direct URL
+    match fetch_player_android_vr(video_id) {
+        .Ok(info) => {
+            cache_resolved_stream(mut c, video_id, info)
+            return .Ok(move info)
+        },
+        .Err(e) => {
+            errs.push("ANDROID_VR: $e")
+        },
+    }
+
+    // Tier 3 (if not authenticated): WEB_REMIX + QuickJS cipher
+    if !authed {
+        match fetch_player_web_remix(mut c, video_id) {
+            .Ok(info) => {
+                cache_resolved_stream(mut c, video_id, info)
+                return .Ok(move info)
+            },
+            .Err(e) => {
+                errs.push("WEB_REMIX: $e")
+            },
+        }
+    }
+
+    // Tier 4: IOS last-resort fallback
+    match fetch_player_ios(video_id) {
+        .Ok(info) => {
+            cache_resolved_stream(mut c, video_id, info)
+            return .Ok(move info)
+        },
+        .Err(e) => {
+            errs.push("IOS: $e")
+        },
+    }
+
+    let joined: str = std.text.join(errs, "; ")
+    .Err("Failed to resolve audio stream for $video_id ($joined)")
+}

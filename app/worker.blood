@@ -1,0 +1,237 @@
+namespace ytm_app
+
+// ============================================================================
+// Non-Blocking Background Workers (API Worker + Artwork Worker + Auth Worker)
+// ============================================================================
+
+pub enum WorkReq {
+    WarmCipher
+    SetSession { session: Option<ytm_core.AuthSession> }
+    LoadHome
+    LoadExplore
+    LoadLibrary
+    LoadLikedSongs
+    LoadCollection { browse_id: str }
+    Search { query: str, filter: ytm_core.SearchFilter }
+    ResolveAndPlay { play_seq: u64, track: ytm_core.Track }
+    FetchUpNext { video_id: str, playlist_id: Option<str> }
+    FetchLyrics { video_id: str, browse_id: str }
+    SetLike { video_id: str, status: ytm_core.LikeStatus }
+    FetchAccountInfo
+    PrefetchNext { video_id: str }
+    Shutdown
+}
+
+pub enum ArtReq {
+    FetchArt { url: str, max_px: u32 }
+    Shutdown
+}
+
+@derive(Copy)
+pub enum AuthReq {
+    GoogleSignIn
+    Shutdown
+}
+
+pub enum WorkResp {
+    HomeLoaded { result: Result<Vec<ytm_core.Shelf>, str> }
+    ExploreLoaded { result: Result<Vec<ytm_core.Shelf>, str> }
+    LibraryLoaded { result: Result<Vec<ytm_core.Shelf>, str> }
+    LikedLoaded { result: Result<ytm_core.CollectionDetail, str> }
+    CollectionLoaded { browse_id: str, result: Result<ytm_core.CollectionDetail, str> }
+    SearchLoaded { query: str, result: Result<Vec<ytm_core.Shelf>, str> }
+    StreamResolved { play_seq: u64, track: ytm_core.Track, stream: ytm_core.AudioStreamInfo }
+    StreamError { play_seq: u64, error: str }
+    UpNextLoaded { video_id: str, result: Result<ytm_core.UpNextData, str> }
+    LyricsLoaded { video_id: str, result: Result<Option<ytm_core.LyricsData>, str> }
+    LikeUpdated { video_id: str, status: ytm_core.LikeStatus, result: Result<(), str> }
+    AccountLoaded { info: Option<ytm_core.AccountInfo> }
+    AuthSucceeded { session: ytm_core.AuthSession }
+    AuthFailed { error: str }
+    ArtDecoded { art: DecodedArt }
+    ArtFailed { url: str }
+    StatusNote { text: str }
+}
+
+priv fn handle_google_signin() -> Result<ytm_core.AuthSession, str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let raw_opt: Option<str> = ytm_native.spawn_auth_window()
+    // Clean up any ephemeral WebView2 profile directory immediately after the child exits.
+    ytm_client.cleanup_stale_auth_webview_dirs()
+    let .Some(json_pairs) = move raw_opt else {
+        return .Err("Google sign-in window closed before capturing a YouTube Music session.")
+    }
+    let pairs: Vec<(str, str)> = ytm_core.parse_auth_cookie_pairs(json_pairs)
+    if pairs.is_empty() {
+        return .Err("No YouTube Music cookies were returned from Google sign-in.")
+    }
+    let session: ytm_core.AuthSession = ytm_core.AuthSession.from_pairs(pairs)?
+    let _ = ytm_client.save_session(session)
+    .Ok(move session)
+}
+
+/// Named worker loop owning `YtmClient` for InnerTube browsing, playback resolution,
+/// QuickJS cipher warming, Up Next, Lyrics, Like/Dislike, and Google sign-in subprocesses.
+pub fn run_api_worker(
+    req_ch: std.sync.Channel<WorkReq>,
+    resp_ch: std.sync.Channel<WorkResp>,
+    initial_session: Option<ytm_core.AuthSession>,
+) needs { ytm_native.YtmSys } {
+    let client: ytm_client.YtmClient = ytm_client.YtmClient.new(initial_session)
+    loop {
+        let req_opt: Option<WorkReq> = try {
+            .Some(req_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None
+        }
+        let .Some(req) = move req_opt else {
+            break
+        }
+        match move req {
+            .Shutdown => {
+                break
+            }
+            .WarmCipher => {
+                client.warm_up_cipher()
+            }
+            .SetSession { session } => {
+                client.set_session(session)
+            }
+            .LoadHome => {
+                let res = client.fetch_home()
+                let _ = resp_ch.send(.HomeLoaded { result: move res })
+            }
+            .LoadExplore => {
+                let res = client.fetch_explore()
+                let _ = resp_ch.send(.ExploreLoaded { result: move res })
+            }
+            .LoadLibrary => {
+                let res = client.fetch_library()
+                let _ = resp_ch.send(.LibraryLoaded { result: move res })
+            }
+            .LoadLikedSongs => {
+                let res = client.fetch_liked_songs()
+                let _ = resp_ch.send(.LikedLoaded { result: move res })
+            }
+            .LoadCollection { browse_id } => {
+                let res = client.fetch_collection(browse_id)
+                let _ = resp_ch.send(.CollectionLoaded { browse_id: move browse_id, result: move res })
+            }
+            .Search { query, filter } => {
+                let res = client.search(query, filter)
+                let _ = resp_ch.send(.SearchLoaded { query: move query, result: move res })
+            }
+            .ResolveAndPlay { play_seq, track } => {
+                match client.resolve_audio_stream(track.video_id) {
+                    .Ok(stream) => {
+                        let _ = resp_ch.send(.StreamResolved {
+                            play_seq: play_seq,
+                            track: move track,
+                            stream: move stream,
+                        })
+                    }
+                    .Err(e) => {
+                        let _ = resp_ch.send(.StreamError {
+                            play_seq: play_seq,
+                            error: move e,
+                        })
+                    }
+                }
+            }
+            .FetchUpNext { video_id, playlist_id } => {
+                let res = client.fetch_up_next(video_id, playlist_id)
+                let _ = resp_ch.send(.UpNextLoaded { video_id: move video_id, result: move res })
+            }
+            .FetchLyrics { video_id, browse_id } => {
+                let res = client.fetch_lyrics(browse_id)
+                let _ = resp_ch.send(.LyricsLoaded { video_id: move video_id, result: move res })
+            }
+            .SetLike { video_id, status } => {
+                let res = client.set_like_status(video_id, status)
+                let _ = resp_ch.send(.LikeUpdated {
+                    video_id: move video_id,
+                    status: status,
+                    result: move res,
+                })
+            }
+            .FetchAccountInfo => {
+                let info: Option<ytm_core.AccountInfo> = match client.fetch_account_info() {
+                    .Ok(opt) => move opt,
+                    .Err(_) => .None,
+                }
+                let _ = resp_ch.send(.AccountLoaded { info: move info })
+            }
+            .PrefetchNext { video_id } => {
+                let _ = client.resolve_audio_stream(video_id)
+            }
+        }
+    }
+}
+
+/// Dedicated Google Sign-In worker so spawning the WebView2 auth window never
+/// blocks InnerTube browsing, playback resolution, or other API requests.
+pub fn run_auth_worker(
+    auth_req_ch: std.sync.Channel<AuthReq>,
+    api_req_ch: std.sync.Channel<WorkReq>,
+    resp_ch: std.sync.Channel<WorkResp>,
+) needs { ytm_native.YtmSys, std.sys.Fs } {
+    loop {
+        let req_opt: Option<AuthReq> = try {
+            .Some(auth_req_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None
+        }
+        let .Some(req) = move req_opt else {
+            break
+        }
+        match move req {
+            .Shutdown => {
+                break
+            }
+            .GoogleSignIn => {
+                match handle_google_signin() {
+                    .Ok(session) => {
+                        let _ = api_req_ch.send(.SetSession { session: .Some(session.clone()) })
+                        let _ = resp_ch.send(.AuthSucceeded { session: move session })
+                    }
+                    .Err(e) => {
+                        let _ = resp_ch.send(.AuthFailed { error: move e })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated artwork worker loop: fetches disk-cached/HTTP album art and decodes/resizes
+/// via pure-Blood `pkg/image` in parallel without ever blocking InnerTube API or audio calls.
+pub fn run_art_worker(
+    art_req_ch: std.sync.Channel<ArtReq>,
+    resp_ch: std.sync.Channel<WorkResp>,
+) needs { ytm_native.YtmSys, std.sys.Fs } {
+    loop {
+        let req_opt: Option<ArtReq> = try {
+            .Some(art_req_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None
+        }
+        let .Some(req) = move req_opt else {
+            break
+        }
+        match move req {
+            .Shutdown => {
+                break
+            }
+            .FetchArt { url, max_px } => {
+                if ytm_client.fetch_artwork_bytes(url) is .Some(bytes) {
+                    if decode_artwork_rgba(url, bytes.view_of(), max_px) is .Some(art) {
+                        let _ = resp_ch.send(.ArtDecoded { art: move art })
+                    } else {
+                        let _ = resp_ch.send(.ArtFailed { url: move url })
+                    }
+                } else {
+                    let _ = resp_ch.send(.ArtFailed { url: move url })
+                }
+            }
+        }
+    }
+}

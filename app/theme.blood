@@ -1,0 +1,72 @@
+namespace ytm_app
+
+// ============================================================================
+// Heartbeat — Obsidian & Crimson Design System
+// ============================================================================
+
+pub fn c_bg_base() -> ui.Color { ui.Color.srgb(9u8, 9u8, 11u8, 1.0) }
+pub fn c_bg_sidebar() -> ui.Color { ui.Color.srgb(13u8, 13u8, 17u8, 1.0) }
+pub fn c_bg_player() -> ui.Color { ui.Color.srgb(14u8, 14u8, 19u8, 1.0) }
+pub fn c_bg_surface() -> ui.Color { ui.Color.srgb(20u8, 20u8, 26u8, 1.0) }
+pub fn c_bg_elevated() -> ui.Color { ui.Color.srgb(27u8, 27u8, 35u8, 1.0) }
+pub fn c_bg_hover() -> ui.Color { ui.Color.srgb(36u8, 36u8, 47u8, 1.0) }
+pub fn c_bg_pressed() -> ui.Color { ui.Color.srgb(22u8, 22u8, 30u8, 1.0) }
+
+pub fn c_border_subtle() -> ui.Color { ui.Color.srgb(34u8, 34u8, 44u8, 1.0) }
+pub fn c_border_strong() -> ui.Color { ui.Color.srgb(50u8, 50u8, 64u8, 1.0) }
+
+pub fn c_text_primary() -> ui.Color { ui.Color.srgb(245u8, 245u8, 247u8, 1.0) }
+pub fn c_text_secondary() -> ui.Color { ui.Color.srgb(161u8, 161u8, 174u8, 1.0) }
+pub fn c_text_muted() -> ui.Color { ui.Color.srgb(110u8, 110u8, 124u8, 1.0) }
+
+pub fn c_accent() -> ui.Color { ui.Color.srgb(255u8, 0u8, 51u8, 1.0) }
+pub fn c_accent_hover() -> ui.Color { ui.Color.srgb(255u8, 41u8, 82u8, 1.0) }
+pub fn c_accent_soft() -> ui.Color { ui.Color.srgb(255u8, 0u8, 51u8, 0.15) }
+
+pub fn c_success() -> ui.Color { ui.Color.srgb(34u8, 197u8, 94u8, 1.0) }
+pub fn c_overlay_scrim() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 0.72) }
+
+// ============================================================================
+// DirectWrite Typography Helpers
+// ============================================================================
+
+pub fn f_hero() -> ui.Font { ui.Font.sized(24.0, ui.FACE_BOLD) }
+pub fn f_title() -> ui.Font { ui.Font.sized(19.0, ui.FACE_BOLD) }
+pub fn f_section() -> ui.Font { ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }
+pub fn f_modal_title() -> ui.Font { ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }
+pub fn f_brand() -> ui.Font { ui.Font.sized(13.5, ui.FACE_BOLD) }
+pub fn f_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+pub fn f_body_bold() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+pub fn f_small() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
+pub fn f_small_bold() -> ui.Font { ui.Font.sized(11.5, ui.FACE_SEMIBOLD) }
+pub fn f_micro() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
+pub fn f_mono() -> ui.Font { ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) }
+pub fn f_icon_md() -> ui.Font { ui.Font.sized(14.5, ui.FACE_REGULAR) }
+pub fn f_icon_lg() -> ui.Font { ui.Font.sized(20.0, ui.FACE_REGULAR) }
+pub fn f_icon_hero() -> ui.Font { ui.Font.sized(32.0, ui.FACE_REGULAR) }
+
+// ============================================================================
+// Stable Focusable Field IDs
+// ============================================================================
+
+/// Exact hierarchical `ui.Id` of the header search `v.field("search_input", ...)`.
+pub fn search_input_id() -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("workspace")
+        .child("center")
+        .child("header_wrap")
+        .child("header")
+        .child("header_left")
+        .child("search_input")
+}
+
+/// Exact hierarchical `ui.Id` of the auth modal cookie `v.field("cookie_input", ...)`.
+pub fn cookie_input_id() -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("auth_scrim")
+        .child("auth_card")
+        .child("cookie_input")
+}

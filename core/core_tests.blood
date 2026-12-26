@@ -1,0 +1,701 @@
+namespace ytm_core;
+
+// ---------------------------------------------------------------------------
+// SHA-1 RFC 3174 vectors
+// ---------------------------------------------------------------------------
+
+test "sha1_hex matches RFC 3174 test vectors" {
+    assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}
+
+// ---------------------------------------------------------------------------
+// Duration parsing & formatting
+// ---------------------------------------------------------------------------
+
+test "parse_duration_secs handles M:SS, H:MM:SS, and non-durations" {
+    assert parse_duration_secs("3:45") == .Some(225u64)
+    assert parse_duration_secs("1:02:03") == .Some(3723u64)
+    assert parse_duration_secs(" 0:09 ") == .Some(9u64)
+    assert parse_duration_secs("Song") == .None
+    assert parse_duration_secs("") == .None
+    assert parse_duration_secs("1:2:3:4") == .None
+    assert parse_duration_secs("3:xx") == .None
+}
+
+test "format_duration formats M:SS and H:MM:SS" {
+    assert format_duration(0.0) == "0:00"
+    assert format_duration(-5.0) == "0:00"
+    assert format_duration(65.9) == "1:05"
+    assert format_duration(225.0) == "3:45"
+    assert format_duration(3723.0) == "1:02:03"
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnail upscaling & Track helpers
+// ---------------------------------------------------------------------------
+
+test "upscale_ytm_thumbnail handles =w and =s Google URLs" {
+    let w_url: str = "https://lh3.googleusercontent.com/abc123=w60-h60-l90-rj"
+    assert upscale_ytm_thumbnail(w_url, 544u32) == "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj"
+
+    let s_url: str = "https://yt3.ggpht.com/xyz789=s60-c-k-c0x00ffffff-no-rj"
+    assert upscale_ytm_thumbnail(s_url, 256u32) == "https://yt3.ggpht.com/xyz789=s256-c-k-c0x00ffffff-no-rj"
+
+    let other: str = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+    assert upscale_ytm_thumbnail(other, 544u32) == other
+
+    let tr: Track = Track {
+        video_id: "vid1",
+        title: "Track 1",
+        artist: "Artist 1",
+        album: .None,
+        album_browse_id: .None,
+        artist_browse_id: .None,
+        duration_text: "3:45",
+        duration_secs: .Some(225u64),
+        thumbnail_url: w_url,
+        playlist_id: .None,
+        like_status: .Indifferent,
+    }
+    assert tr.high_res_thumbnail() == "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj"
+    assert tr.card_thumbnail() == "https://lh3.googleusercontent.com/abc123=w256-h256-l90-rj"
+    assert tr.thumb_sized(120u32) == "https://lh3.googleusercontent.com/abc123=w120-h120-l90-rj"
+}
+
+// ---------------------------------------------------------------------------
+// AuthSession & SAPISIDHASH
+// ---------------------------------------------------------------------------
+
+test "AuthSession from_cookie_header and authorization_header" {
+    let raw: str = "VISITOR_INFO1_LIVE=xyz; __Secure-3PAPISID=abc3p/def; __Secure-1PAPISID=abc1p/def; SAPISID=abcmain/def"
+    let res: Result<AuthSession, str> = AuthSession.from_cookie_header(raw)
+    let .Ok(sess) = res else {
+        assert false
+        return
+    }
+    assert sess.is_authenticated()
+    assert sess.sapisid() == .Some("abc3p/def")
+
+    let ch: str = sess.cookie_header()
+    assert ch.contains("__Secure-3PAPISID=abc3p/def")
+    assert ch.contains("SAPISID=abcmain/def")
+
+    let auth_opt: Option<str> = sess.authorization_header("https://music.youtube.com", 1700000000u64)
+    let .Some(auth) = auth_opt else {
+        assert false
+        return
+    }
+    let expected_3p: str = sha1_hex("1700000000 abc3p/def https://music.youtube.com")
+    let expected_1p: str = sha1_hex("1700000000 abc1p/def https://music.youtube.com")
+    assert auth.contains("SAPISIDHASH 1700000000_$expected_3p")
+    assert auth.contains("SAPISID1PHASH 1700000000_$expected_1p")
+    assert auth.contains("SAPISID3PHASH 1700000000_$expected_3p")
+
+    let bad: Result<AuthSession, str> = AuthSession.from_cookie_header("FOO=bar")
+    assert bad.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// URL decoding, form-urlencoded, UTF-8 truncation, JSON escape
+// ---------------------------------------------------------------------------
+
+test "url_decode and parse_form_urlencoded handle signatureCipher" {
+    let cipher: str = "s=ABC%2F123%3D%3D&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fid%3D1%26title%3DHello+World"
+    let params: Map<str, str> = parse_form_urlencoded(cipher)
+    assert params.lookup("sp") == .Some("sig")
+    assert params.lookup("s") == .Some("ABC/123==")
+    assert params.lookup("url") == .Some("https://rr1.googlevideo.com/videoplayback?id=1&title=Hello World")
+}
+
+test "trunc_utf8 respects multibyte UTF-8 boundaries" {
+    assert trunc_utf8("hello", 10u64) == "hello"
+    assert trunc_utf8("hello world", 5u64) == "hello\u{2026}"
+    // "café!" = c(1) a(1) f(1) é(2) !(1) => 6 bytes; cutting at 4 floors to 3 ("caf")
+    assert trunc_utf8("caf\u{00E9}!", 4u64) == "caf\u{2026}"
+}
+
+test "json_escape escapes control chars, quotes, and backslashes" {
+    assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
+    assert json_quote("hi") == "\"hi\""
+}
+
+// ---------------------------------------------------------------------------
+// Cipher JS extraction helpers
+// ---------------------------------------------------------------------------
+
+test "cipher JS extraction and patching helpers" {
+    let iframe_js: str = "var scriptUrl = 'https:\\/\\/www.youtube.com\\/s\\/player\\/9a279502\\/www-widgetapi.vflset\\/www-widgetapi.js';"
+    assert extract_player_hash(iframe_js) == .Some("9a279502")
+
+    let base_js: str = "var _yt_player={};(function(g){var x={signatureTimestamp:20145};var ka=function(a,b,c){a.set(\"alr\",\"yes\");c&&(a.set(b,c));return a};})(_yt_player);"
+    assert extract_sts(base_js) == .Some(20145u64)
+    let ka_opt: Option<str> = extract_ka_fn_name(base_js)
+    assert ka_opt == .Some("ka")
+
+    let .Some(patched) = build_patched_player_js(base_js, "ka") else {
+        assert false
+        return
+    }
+    assert patched.contains("g.__ytm_resolve = function(rawUrl, sp, s)")
+    assert patched.contains("var obj = ka(rawUrl, sp, s);")
+    assert patched.ends_with("})(_yt_player);")
+}
+
+// ---------------------------------------------------------------------------
+// Player audio candidate selection
+// ---------------------------------------------------------------------------
+
+test "pick_best_audio_candidate prefers Opus over AAC and parses metadata" {
+    let json: str = r#"{
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {
+            "title": "Midnight City",
+            "author": "M83",
+            "lengthSeconds": "243",
+            "thumbnail": {"thumbnails": [{"url": "https://img/small.jpg"}, {"url": "https://img/big.jpg"}]}
+        },
+        "streamingData": {
+            "adaptiveFormats": [
+                {"mimeType": "video/mp4; codecs=\"avc1\"", "bitrate": 2000000, "url": "https://v.example/vid"},
+                {"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 256000, "url": "https://a.example/aac", "contentLength": "4000000", "approxDurationMs": "243500"},
+                {"mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "signatureCipher": "s=XYZ&sp=sig&url=https%3A%2F%2Fa.example%2Fopus", "contentLength": "3500000", "approxDurationMs": "243200"}
+            ]
+        }
+    }"#
+
+    let res: Result<AudioCandidate, str> = pick_best_audio_candidate(json)
+    let .Ok(c) = res else {
+        assert false
+        return
+    }
+    assert c.codec_hint == "webm"
+    assert c.bitrate == 160000u32
+    assert c.url == .None
+    assert c.signature_cipher == .Some("s=XYZ&sp=sig&url=https%3A%2F%2Fa.example%2Fopus")
+    assert c.content_length == .Some(3500000u64)
+    assert c.title == "Midnight City"
+    assert c.artist == "M83"
+    assert c.thumbnail_url == "https://img/big.jpg"
+}
+
+test "pick_best_audio_candidate reports playability errors" {
+    let json: str = r#"{"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm your age"}}"#
+    let res: Result<AudioCandidate, str> = pick_best_audio_candidate(json)
+    let .Err(msg) = res else {
+        assert false
+        return
+    }
+    assert msg.contains("LOGIN_REQUIRED")
+    assert msg.contains("Sign in to confirm your age")
+}
+
+// ---------------------------------------------------------------------------
+// InnerTube Browse / Collection / UpNext / Lyrics / Account / Auth pairs
+// ---------------------------------------------------------------------------
+
+test "extract_visitor_data and parse_browse_shelves" {
+    let json: str = r#"{
+        "responseContext": {"visitorData": "Cgt2aXNpdG9yMTIz"},
+        "contents": {
+            "singleColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": {"runs": [{"text": "Quick picks"}]},
+                                                    "strapline": {"runs": [{"text": "START RADIO FROM A SONG"}]}
+                                                }
+                                            },
+                                            "contents": [
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "flexColumns": [
+                                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Starboy"}]}}},
+                                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                                                                {"text": "The Weeknd", "navigationEndpoint": {"browseEndpoint": {"browseId": "UC0WP5P-ufpRfjbNrmOWwLBQ"}}},
+                                                                {"text": " • "},
+                                                                {"text": "Starboy", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_12345"}}},
+                                                                {"text": " • "},
+                                                                {"text": "3:50"}
+                                                            ]}}}
+                                                        ],
+                                                        "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/t=w60-h60"}]}}},
+                                                        "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "34Na4j8AVgA", "playlistId": "RDAMVM34Na4j8AVgA"}}}}}}
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": {"runs": [{"text": "Albums for you"}]}
+                                                }
+                                            },
+                                            "contents": [
+                                                {
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": {"runs": [{"text": "Random Access Memories"}]},
+                                                        "subtitle": {"runs": [{"text": "Album • Daft Punk"}]},
+                                                        "thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/ram=w226-h226"}]}}},
+                                                        "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_RAM"}}
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    }"#
+
+    assert extract_visitor_data(json) == .Some("Cgt2aXNpdG9yMTIz")
+
+    let shelves: Vec<Shelf> = parse_browse_shelves(json)
+    assert shelves.len() == 2u64
+    assert shelves[0u64].title == "Quick picks"
+    assert shelves[0u64].subtitle == .Some("START RADIO FROM A SONG")
+    assert shelves[0u64].layout == .TrackList
+    assert shelves[0u64].items.len() == 1u64
+    let .Some(t0) = shelves[0u64].items[0u64].track.clone() else {
+        assert false
+        return
+    }
+    assert t0.video_id == "34Na4j8AVgA"
+    assert t0.artist == "The Weeknd"
+    assert t0.album == .Some("Starboy")
+    assert t0.album_browse_id == .Some("MPREb_12345")
+    assert t0.duration_secs == .Some(230u64)
+
+    assert shelves[1u64].title == "Albums for you"
+    assert shelves[1u64].layout == .CardGrid
+    assert shelves[1u64].items[0u64].target == .Browse { browse_id: "MPREb_RAM" }
+}
+
+test "parse_collection_detail extracts header, tracks, and fallback album" {
+    let json: str = r#"{
+        "contents": {
+            "twoColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [{
+                                    "musicResponsiveHeaderRenderer": {
+                                        "title": {"runs": [{"text": "Discovery"}]},
+                                        "straplineTextOne": {"runs": [{"text": "Daft Punk"}]},
+                                        "subtitle": {"runs": [{"text": "Album • 2001"}]},
+                                        "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/disc=w544-h544"}]}}}
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }],
+                "secondaryContents": {
+                    "sectionListRenderer": {
+                        "contents": [{
+                            "musicShelfRenderer": {
+                                "contents": [{
+                                    "musicResponsiveListItemRenderer": {
+                                        "flexColumns": [
+                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "One More Time", "navigationEndpoint": {"watchEndpoint": {"videoId": "FGBhQbmPwH8"}}}]}}},
+                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Daft Punk"}]}}}
+                                        ],
+                                        "fixedColumns": [
+                                            {"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "5:20"}]}}}
+                                        ]
+                                    }
+                                }]
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    }"#
+
+    let col: CollectionDetail = parse_collection_detail(json, "MPREb_DISC")
+    assert col.title == "Discovery"
+    assert col.subtitle == "Daft Punk \u{2022} Album • 2001"
+    assert col.tracks.len() == 1u64
+    assert col.tracks[0u64].video_id == "FGBhQbmPwH8"
+    assert col.tracks[0u64].album == .Some("Discovery")
+    assert col.tracks[0u64].thumbnail_url == "https://lh3.googleusercontent.com/disc=w544-h544"
+    assert col.tracks[0u64].duration_secs == .Some(320u64)
+}
+
+test "parse_up_next, parse_lyrics, parse_account_info, and parse_auth_cookie_pairs" {
+    let next_json: str = r#"{
+        "contents": {
+            "singleColumnMusicWatchNextResultsRenderer": {
+                "tabbedRenderer": {
+                    "watchNextTabbedResultsRenderer": {
+                        "tabs": [
+                            {
+                                "tabRenderer": {
+                                    "title": "Up next",
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoRenderer": {
+                                                            "videoId": "abc123",
+                                                            "title": {"runs": [{"text": "Digital Love"}]},
+                                                            "shortBylineText": {"runs": [{"text": "Daft Punk • Discovery"}]},
+                                                            "lengthText": {"runs": [{"text": "4:58"}]},
+                                                            "thumbnail": {"thumbnails": [{"url": "https://img/dl.jpg"}]}
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "tabRenderer": {
+                                    "title": "Lyrics",
+                                    "endpoint": {"browseEndpoint": {"browseId": "MPLYt_999"}}
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        "playerOverlays": {
+            "playerOverlayRenderer": {
+                "actions": [{"likeButtonRenderer": {"likeStatus": "LIKE"}}]
+            }
+        }
+    }"#
+
+    let up: UpNextData = parse_up_next(next_json)
+    assert up.tracks.len() == 1u64
+    assert up.tracks[0u64].video_id == "abc123"
+    assert up.tracks[0u64].artist == "Daft Punk"
+    assert up.tracks[0u64].duration_secs == .Some(298u64)
+    assert up.lyrics_browse_id == .Some("MPLYt_999")
+    assert up.current_like_status == .Some(.Like)
+
+    let lyrics_json: str = r#"{
+        "contents": {
+            "sectionListRenderer": {
+                "contents": [{
+                    "musicDescriptionShelfRenderer": {
+                        "description": {"runs": [{"text": "Last night I had a dream about you"}]},
+                        "footer": {"runs": [{"text": "Source: LyricFind"}]}
+                    }
+                }]
+            }
+        }
+    }"#
+    let .Some(lyr) = parse_lyrics(lyrics_json) else {
+        assert false
+        return
+    }
+    assert lyr.text == "Last night I had a dream about you"
+    assert lyr.source == .Some("Source: LyricFind")
+
+    let acct_json: str = r#"{
+        "actions": [{
+            "openPopupAction": {
+                "popup": {
+                    "multiPageMenuRenderer": {
+                        "header": {
+                            "activeAccountHeaderRenderer": {
+                                "accountName": {"runs": [{"text": "Alex Rivera"}]},
+                                "channelHandle": {"runs": [{"text": "@alexr"}]},
+                                "accountPhoto": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/avatar=s88"}]}
+                            }
+                        }
+                    }
+                }
+            }
+        }]
+    }"#
+    let .Some(acct) = parse_account_info(acct_json) else {
+        assert false
+        return
+    }
+    assert acct.name == "Alex Rivera"
+    assert acct.handle == .Some("@alexr")
+    assert acct.avatar_url == .Some("https://lh3.googleusercontent.com/avatar=s88")
+
+    let pairs: Vec<(str, str)> = parse_auth_cookie_pairs(r#"[["SAPISID","tok123"],["HSID","h456"]]"#)
+    assert pairs.len() == 2u64
+    assert pairs[0u64].0 == "SAPISID"
+    assert pairs[0u64].1 == "tok123"
+    let .Ok(sess) = AuthSession.from_pairs(pairs) else {
+        assert false
+        return
+    }
+    assert sess.sapisid() == .Some("tok123")
+}
+
+// ---------------------------------------------------------------------------
+// JSON serialization parity with ytm-rs (AppConfig & AuthSession)
+// ---------------------------------------------------------------------------
+
+test "AppConfig JSON round-trip and RepeatMode cycle" {
+    assert RepeatMode.Off.cycle() == .All
+    assert RepeatMode.All.cycle() == .One
+    assert RepeatMode.One.cycle() == .Off
+
+    let cfg: AppConfig = AppConfig {
+        volume: 0.5,
+        muted: true,
+        shuffle: true,
+        repeat: .One,
+        minimize_to_tray: false,
+        autoplay_radio: true,
+    }
+    let encoded: str = std.json.encode<AppConfig>(cfg)
+    assert encoded.contains("\"repeat\":\"One\"")
+    assert encoded.contains("\"minimize_to_tray\":false")
+
+    let decoded: AppConfig = std.json.decode<AppConfig>(encoded)?
+    assert decoded.volume == 0.5
+    assert decoded.muted == true
+    assert decoded.shuffle == true
+    assert decoded.repeat == .One
+    assert decoded.minimize_to_tray == false
+    assert decoded.autoplay_radio == true
+
+    // Decode ytm-rs style JSON with defaults
+    let ytm_rs_cfg: AppConfig = std.json.decode<AppConfig>(r#"{"volume":0.75,"muted":false,"shuffle":false,"repeat":"All","minimize_to_tray":true,"autoplay_radio":true}"#)?
+    assert ytm_rs_cfg.repeat == .All
+    assert ytm_rs_cfg.autoplay_radio == true
+}
+
+test "AuthSession decodes ytm-rs session JSON directly" {
+    let ytm_rs_json: str = r#"{
+        "cookies": {"__Secure-3PAPISID": "secret3p", "SAPISID": "secret1"},
+        "auth_user": "0",
+        "visitor_id": "vis_abc",
+        "account_name": "Jane Doe",
+        "account_email": "jane@example.com",
+        "account_avatar": null
+    }"#
+    let sess: AuthSession = std.json.decode<AuthSession>(ytm_rs_json)?
+    assert sess.is_authenticated()
+    assert sess.sapisid() == .Some("secret3p")
+    assert sess.auth_user == "0"
+    assert sess.visitor_id == .Some("vis_abc")
+    assert sess.account_name == .Some("Jane Doe")
+    assert sess.account_email == .Some("jane@example.com")
+    assert sess.account_avatar == .None
+}
+
+test "parse_search_shelves handles Top Result card shelf and SearchFilter helpers" {
+    assert SearchFilter.All.label() == "Top"
+    assert SearchFilter.All.params() == .None
+    assert SearchFilter.Songs.label() == "Songs"
+    assert SearchFilter.Songs.params() == .Some("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D")
+    assert SearchFilter.Playlists.params() == .Some("EgWKAQIoAWoKEAkQBRAKEAMQBA%3D%3D")
+
+    let search_json: str = r#"{
+        "contents": {
+            "tabbedSearchResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "musicCardShelfRenderer": {
+                                            "header": {"musicCardShelfHeaderBasicRenderer": {"title": {"runs": [{"text": "Top result"}]}}},
+                                            "title": {"runs": [{"text": "Harder, Better, Faster, Stronger", "navigationEndpoint": {"watchEndpoint": {"videoId": "gAjR4_CbPpQ"}}}]},
+                                            "subtitle": {"runs": [{"text": "Song • Daft Punk • 3:44"}]},
+                                            "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://img/hbfs.jpg"}]}}}
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    }"#
+
+    let shelves: Vec<Shelf> = parse_search_shelves(search_json)
+    assert shelves.len() == 1u64
+    assert shelves[0u64].title == "Top result"
+    assert shelves[0u64].items.len() == 1u64
+    let .Some(tr) = shelves[0u64].items[0u64].track.clone() else {
+        assert false
+        return
+    }
+    assert tr.video_id == "gAjR4_CbPpQ"
+    assert tr.artist == "Daft Punk"
+}
+
+// ---------------------------------------------------------------------------
+// Security & Parser Regression Tests (H5, M1, M2, LOW2, BUG 5, BUG 6)
+// ---------------------------------------------------------------------------
+
+test "is_trusted_media_url and is_trusted_audio_stream_url enforce HTTPS allowlists" {
+    assert is_trusted_media_url("https://lh3.googleusercontent.com/abc=w544-h544")
+    assert is_trusted_media_url("https://yt3.ggpht.com/xyz=s88")
+    assert is_trusted_media_url("https://i.ytimg.com/vi/abc/hqdefault.jpg")
+    assert is_trusted_media_url("https://music.youtube.com/img.png")
+    assert !is_trusted_media_url("http://lh3.googleusercontent.com/abc")
+    assert !is_trusted_media_url("file://attacker/share/img.png")
+    assert !is_trusted_media_url("https://lh3.googleusercontent.com@evil.com/x.png")
+    assert !is_trusted_media_url("https://evilgoogleusercontent.com/x.png")
+    assert !is_trusted_media_url("https://lh3.googleusercontent.com/x\r\nEvil: 1")
+
+    assert is_trusted_audio_stream_url("https://rr1---sn-abc.googlevideo.com/videoplayback?id=1")
+    assert is_trusted_audio_stream_url("https://www.youtube.com/videoplayback?id=1")
+    assert !is_trusted_audio_stream_url("http://rr1.googlevideo.com/videoplayback")
+    assert !is_trusted_audio_stream_url("https://evilgooglevideo.com/videoplayback")
+    assert !is_trusted_audio_stream_url("https://googlevideo.com@evil.com/videoplayback")
+}
+
+test "extract_player_hash validates length and charset" {
+    assert extract_player_hash("player\\/9a279502\\/") == .Some("9a279502")
+    assert extract_player_hash("player\\/ab_12-CD\\/") == .Some("ab_12-CD")
+    assert extract_player_hash("player\\/abc\\/") == .None
+    assert extract_player_hash("player\\/..%2f..%2fevil\\/") == .None
+    assert extract_player_hash("player\\/bad hash\\/") == .None
+}
+
+test "M1 rejects CRLF, NUL, and invalid cookie names and validates auth_user" {
+    assert extract_visitor_data("{\"responseContext\":{\"visitorData\":\"bad\\r\\nX-Inject: 1\"}}") == .None
+    assert extract_visitor_data("{\"responseContext\":{\"visitorData\":\"bad\\u0000null\"}}") == .None
+    assert extract_visitor_data("{\"responseContext\":{\"visitorData\":\"Cgt2aXNpdG9y\"}}") == .Some("Cgt2aXNpdG9y")
+
+    assert AuthSession.from_cookie_header("SAPISID=abc\r\nX-Inject: 1").is_err()
+    assert AuthSession.from_cookie_header("Bad Name=1; SAPISID=abc").is_err()
+    assert AuthSession.from_cookie_header("Bad:Name=1; SAPISID=abc").is_err()
+
+    let bad_pairs: Vec<(str, str)> = [("SAPISID", "ok\nInjected: yes")]
+    assert AuthSession.from_pairs(bad_pairs).is_err()
+    let bad_name_pairs: Vec<(str, str)> = [("Bad:Cookie", "val"), ("SAPISID", "ok")]
+    assert AuthSession.from_pairs(bad_name_pairs).is_err()
+
+    let sess: AuthSession = AuthSession {
+        cookies: Map.new<str, str>(),
+        auth_user: "0\r\nX-Evil: 1",
+    }
+    assert sess.validated_auth_user() == "0"
+    let sess2: AuthSession = AuthSession {
+        cookies: Map.new<str, str>(),
+        auth_user: "2",
+    }
+    assert sess2.validated_auth_user() == "2"
+}
+
+test "BUG 5: Search Albums item with browseEndpoint AND overlay watchEndpoint resolves to Browse" {
+    let json: str = r#"{
+        "contents": {
+            "tabbedSearchResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [{
+                                    "musicShelfRenderer": {
+                                        "title": {"runs": [{"text": "Albums"}]},
+                                        "contents": [{
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_RAM123"}},
+                                                "flexColumns": [
+                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Random Access Memories"}]}}},
+                                                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Album • Daft Punk • 2013"}]}}}
+                                                ],
+                                                "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/ram=w120-h120"}]}}},
+                                                "overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "5NV6Rdv1a3I", "playlistId": "OLAK5uy_test"}}}}}}
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    }"#
+
+    let shelves: Vec<Shelf> = parse_search_shelves(json)
+    assert shelves.len() == 1u64
+    assert shelves[0u64].items.len() == 1u64
+    assert shelves[0u64].items[0u64].target == .Browse { browse_id: "MPREb_RAM123" }
+    assert shelves[0u64].items[0u64].track.is_none()
+}
+
+test "BUG 6: parse_search_shelves collects direct musicResponsiveListItemRenderer items inside itemSectionRenderer" {
+    let json: str = r#"{
+        "contents": {
+            "tabbedSearchResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "flexColumns": [
+                                                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Instant Crush", "navigationEndpoint": {"watchEndpoint": {"videoId": "a5uQMwRMHcs"}}}]}}},
+                                                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Daft Punk • 5:37"}]}}}
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    },
+                                    {
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "flexColumns": [
+                                                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Get Lucky", "navigationEndpoint": {"watchEndpoint": {"videoId": "5NV6Rdv1a3I"}}}]}}},
+                                                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Daft Punk • 4:08"}]}}}
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    }"#
+
+    let shelves: Vec<Shelf> = parse_search_shelves(json)
+    assert shelves.len() == 1u64
+    assert shelves[0u64].layout == .TrackList
+    assert shelves[0u64].items.len() == 2u64
+    let .Some(t0) = shelves[0u64].items[0u64].track.clone() else {
+        assert false
+        return
+    }
+    let .Some(t1) = shelves[0u64].items[1u64].track.clone() else {
+        assert false
+        return
+    }
+    assert t0.video_id == "a5uQMwRMHcs"
+    assert t1.video_id == "5NV6Rdv1a3I"
+}
+

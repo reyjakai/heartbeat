@@ -1,0 +1,57 @@
+Package {
+    name: "ytm_native"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ytm_core" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["ytm_*"]
+        windows: Link {
+            c_sources: [
+                "c/ytm_http.c",
+                "c/ytm_cipher.c",
+                "c/ytm_audio.c",
+                "c/ytm_os.c",
+                "c/ytm_auth_webview.c",
+                "c/quickjs/quickjs.c",
+                "c/quickjs/dtoa.c",
+                "c/quickjs/libregexp.c",
+                "c/quickjs/libunicode.c"
+            ]
+            include_dirs: ["c", "c/quickjs", "c/webview2"]
+            lib_dirs: ["c/webview2"]
+            c_flags: [
+                "-DWIN32_LEAN_AND_MEAN",
+                "-DNOMINMAX",
+                "-DUNICODE",
+                "-D_UNICODE",
+                "-DCOBJMACROS",
+                "-D_CRT_SECURE_NO_WARNINGS",
+                "-Wno-unused-parameter",
+                "-Wno-sign-compare",
+                "-Wno-implicit-fallthrough",
+                "-Wno-missing-field-initializers"
+            ]
+            libs: [
+                "winhttp",
+                "crypt32",
+                "mfplat",
+                "mfreadwrite",
+                "mfuuid",
+                "ole32",
+                "oleaut32",
+                "uuid",
+                "runtimeobject",
+                "dwmapi",
+                "user32",
+                "gdi32",
+                "shell32",
+                "advapi32",
+                "shlwapi",
+                "avrt",
+                "winmm",
+                "WebView2LoaderStatic"
+            ]
+        }
+    } }
+}

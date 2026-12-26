@@ -1,0 +1,13 @@
+# Blood build cache & compiled outputs
+.blood/
+*.exe
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib.bak
+
+# Local screenshots & temporary files
+*-preview.png
+smoke*.png
+*.tmp

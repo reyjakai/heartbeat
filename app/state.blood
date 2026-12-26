@@ -1,0 +1,1406 @@
+namespace ytm_app
+
+// ============================================================================
+// Application State, Messages, and Event / Tick Handler
+// ============================================================================
+
+pub enum Msg {
+    Noop
+    Tick
+    SelectPage { page: ytm_core.NavPage }
+    GoBack
+    RefreshPage
+    OpenCollection { browse_id: str }
+    ClickShelfItem { shelf_idx: u64, item_idx: u64 }
+    ClickCollectionTrack { track_idx: u64 }
+    ClickCollectionExtraItem { shelf_idx: u64, item_idx: u64 }
+    PlayAllCollection
+    ShuffleCollection
+    SearchInput { text: str }
+    SubmitSearch
+    SelectSearchFilter { filter: ytm_core.SearchFilter }
+    PlayQueueIndex { index: u64 }
+    TogglePlayPause
+    NextTrack
+    PrevTrack
+    SeekStart { ratio: f32 }
+    SeekMove { ratio: f32 }
+    SeekEnd { ratio: f32 }
+    SeekCancel
+    SeekRelative { delta: f64 }
+    VolumeDrag { ratio: f32 }
+    VolumeCommit { ratio: f32 }
+    VolumeDelta { delta: f32 }
+    ToggleMute
+    ToggleShuffle
+    CycleRepeat
+    ToggleLike
+    ToggleDislike
+    ToggleDrawer
+    SelectDrawerTab { tab: ytm_core.DrawerTab }
+    OpenAuthModal
+    CloseAuthModal
+    StartGoogleSignIn
+    CookieInput { text: str }
+    PasteCookieClipboard
+    SubmitCookies
+    SignOut
+    ToggleMinimizeToTray
+    HideToTray
+    DismissBanner
+    FocusSearch
+    BlurInputs
+    QuitApp
+}
+
+pub struct AppState {
+    pub config: ytm_core.AppConfig
+    pub session: Option<ytm_core.AuthSession>
+    pub account_info: Option<ytm_core.AccountInfo>
+    pub show_auth_modal: bool
+    pub auth_busy: bool
+    pub auth_error: Option<str>
+    pub cookie_input_text: str
+
+    pub page: ytm_core.NavPage
+    pub active_collection_id: str
+    pub nav_history: Vec<(ytm_core.NavPage, str)>
+    pub home_shelves: Vec<ytm_core.Shelf>
+    pub explore_shelves: Vec<ytm_core.Shelf>
+    pub library_shelves: Vec<ytm_core.Shelf>
+    pub liked_detail: Option<ytm_core.CollectionDetail>
+    pub collection_detail: Option<ytm_core.CollectionDetail>
+    pub search_input_text: str
+    pub search_query: str
+    pub search_filter: ytm_core.SearchFilter
+    pub search_shelves: Vec<ytm_core.Shelf>
+    pub loading_page: bool
+    pub status_banner: Option<str>
+
+    pub queue: Vec<ytm_core.Track>
+    pub queue_index: Option<u64>
+    pub play_seq: u64
+    pub active_audio_gen: u64
+    pub last_finished_gen: u64
+    pub is_playing: bool
+    pub is_buffering: bool
+    pub position_secs: f64
+    pub duration_secs: f64
+    pub peak_level: f32
+    pub codec_label: str
+    pub last_audio_error: str
+    pub prefetched_video_id: Option<str>
+
+    pub lyrics_video_id: str
+    pub lyrics_browse_id: Option<str>
+    pub lyrics: Option<ytm_core.LyricsData>
+    pub lyrics_loading: bool
+    pub show_drawer: bool
+    pub drawer_tab: ytm_core.DrawerTab
+
+    pub seeking: bool
+    pub seek_preview_secs: f64
+    pub dragging_volume: bool
+
+    pub search_focused: bool
+    pub cookie_focused: bool
+    pub viewport_w: f32
+    pub viewport_h: f32
+
+    pub last_smtc_playing: Option<bool>
+    pub last_ui_pos_secs: f64
+    pub last_window_visible: bool
+    pub tick_count: u64
+    pub rng_state: u64
+    pub art: ArtCache
+    pub quit_requested: bool
+}
+
+pub fn AppState.new(
+    cfg: ytm_core.AppConfig,
+    move session: Option<ytm_core.AuthSession>,
+    seed: u64,
+) -> AppState {
+    let rng: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    AppState {
+        config: cfg,
+        session: move session,
+        account_info: .None,
+        show_auth_modal: false,
+        auth_busy: false,
+        auth_error: .None,
+        cookie_input_text: "",
+
+        page: .Home,
+        active_collection_id: "",
+        nav_history: [],
+        home_shelves: [],
+        explore_shelves: [],
+        library_shelves: [],
+        liked_detail: .None,
+        collection_detail: .None,
+        search_input_text: "",
+        search_query: "",
+        search_filter: .All,
+        search_shelves: [],
+        loading_page: true,
+        status_banner: .None,
+
+        queue: [],
+        queue_index: .None,
+        play_seq: 0u64,
+        active_audio_gen: 0u64,
+        last_finished_gen: 0u64,
+        is_playing: false,
+        is_buffering: false,
+        position_secs: 0.0,
+        duration_secs: 0.0,
+        peak_level: 0.0f32,
+        codec_label: "",
+        last_audio_error: "",
+        prefetched_video_id: .None,
+
+        lyrics_video_id: "",
+        lyrics_browse_id: .None,
+        lyrics: .None,
+        lyrics_loading: false,
+        show_drawer: true,
+        drawer_tab: .Queue,
+
+        seeking: false,
+        seek_preview_secs: 0.0,
+        dragging_volume: false,
+
+        search_focused: false,
+        cookie_focused: false,
+        viewport_w: 1280.0,
+        viewport_h: 820.0,
+
+        last_smtc_playing: .None,
+        last_ui_pos_secs: -1.0,
+        last_window_visible: true,
+        tick_count: 0u64,
+        rng_state: rng,
+        art: ArtCache.new(),
+        quit_requested: false,
+    }
+}
+
+pub fn AppState.is_authenticated(s: AppState) -> bool {
+    if s.session is .Some(sess) {
+        sess.is_authenticated()
+    } else {
+        false
+    }
+}
+
+pub fn AppState.current_track(s: AppState) -> Option<ytm_core.Track> {
+    if s.queue_index is .Some(idx) {
+        if idx < s.queue.len() {
+            return .Some(s.queue[idx].clone())
+        }
+    }
+    .None
+}
+
+pub fn AppState.current_duration_secs(s: AppState) -> f64 {
+    if s.duration_secs > 0.1 {
+        return s.duration_secs
+    }
+    if s.queue_index is .Some(idx) && idx < s.queue.len() {
+        if s.queue[idx].duration_secs is .Some(d) {
+            return d.to_f64()
+        }
+    }
+    0.0
+}
+
+@overflow(wrap)
+priv fn next_rand_u64(mut s: AppState) -> u64 {
+    let x: u64 = s.rng_state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s.rng_state = if x == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { x }
+    s.rng_state
+}
+
+priv fn request_art(mut s: AppState, url: str, max_px: u32, art_req: std.sync.Channel<ArtReq>) {
+    if url.is_empty() || !ytm_core.is_trusted_media_url(url) {
+        return
+    }
+    if s.art.request_or_touch(url) {
+        let _ = art_req.send(.FetchArt { url: url.clone(), max_px: max_px })
+    }
+}
+
+priv fn safe_smtc_cover_url(raw_url: str) -> str {
+    if ytm_core.is_trusted_media_url(raw_url) {
+        raw_url.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn prefetch_shelves_art(mut s: AppState, shelves: Vec<ytm_core.Shelf>, art_req: std.sync.Channel<ArtReq>) {
+    let count: u64 = 0u64
+    for sh in shelves {
+        let px: u32 = match sh.layout {
+            .CardGrid => 256u32,
+            .TrackList => 120u32,
+        }
+        for item in sh.items {
+            if count >= ART_CACHE_MAX_TEXTURES {
+                return
+            }
+            if !item.thumbnail_url.is_empty() {
+                let u: str = ytm_core.upscale_ytm_thumbnail(item.thumbnail_url, px)
+                request_art(mut s, u, px, art_req)
+                count += 1u64
+            }
+        }
+    }
+}
+
+priv fn prefetch_collection_art(mut s: AppState, col: ytm_core.CollectionDetail, art_req: std.sync.Channel<ArtReq>) {
+    if !col.thumbnail_url.is_empty() {
+        let hero_u: str = ytm_core.upscale_ytm_thumbnail(col.thumbnail_url, 256u32)
+        request_art(mut s, hero_u, 256u32, art_req)
+    }
+    let max_tracks: u64 = std.num.min<u64>(col.tracks.len(), ART_CACHE_MAX_TEXTURES)
+    for i in 0u64..max_tracks {
+        let t_url: str = col.tracks[i].thumbnail_url
+        if !t_url.is_empty() {
+            let u: str = ytm_core.upscale_ytm_thumbnail(t_url, 120u32)
+            request_art(mut s, u, 120u32, art_req)
+        }
+    }
+    if !col.extra_shelves.is_empty() {
+        prefetch_shelves_art(mut s, col.extra_shelves, art_req)
+    }
+}
+
+priv fn prefetch_queue_art(mut s: AppState, art_req: std.sync.Channel<ArtReq>) {
+    if s.queue.is_empty() {
+        return
+    }
+    let cur: u64 = s.queue_index ?? 0u64
+    if cur < s.queue.len() && !s.queue[cur].thumbnail_url.is_empty() {
+        let big: str = s.queue[cur].card_thumbnail()
+        request_art(mut s, big, 256u32, art_req)
+    }
+    let start: u64 = cur.saturating_sub(5u64)
+    let end: u64 = std.num.min<u64>(start + 45u64, s.queue.len())
+    for i in start..end {
+        let t_url: str = s.queue[i].thumbnail_url
+        if !t_url.is_empty() {
+            let u: str = ytm_core.upscale_ytm_thumbnail(t_url, 96u32)
+            request_art(mut s, u, 96u32, art_req)
+        }
+    }
+}
+
+priv fn prefetch_active_page_art(mut s: AppState, art_req: std.sync.Channel<ArtReq>) {
+    match s.page {
+        .Home => prefetch_shelves_art(mut s, s.home_shelves.clone(), art_req),
+        .Explore => prefetch_shelves_art(mut s, s.explore_shelves.clone(), art_req),
+        .Library => prefetch_shelves_art(mut s, s.library_shelves.clone(), art_req),
+        .Search => prefetch_shelves_art(mut s, s.search_shelves.clone(), art_req),
+        .LikedSongs => {
+            if s.liked_detail is .Some(col) {
+                prefetch_collection_art(mut s, col.clone(), art_req)
+            }
+        }
+        .Collection => {
+            if s.collection_detail is .Some(col) {
+                prefetch_collection_art(mut s, col.clone(), art_req)
+            }
+        }
+    }
+}
+
+/// Starts initial background data bootstrap (Home feed, optional Account info, QuickJS cipher warm-up).
+pub fn AppState.bootstrap(
+    mut s: AppState,
+    api_req: std.sync.Channel<WorkReq>,
+) {
+    s.loading_page = true
+    let _ = api_req.send(.LoadHome)
+    if s.is_authenticated() {
+        let _ = api_req.send(.FetchAccountInfo)
+    }
+    let _ = api_req.send(.WarmCipher)
+}
+
+priv fn start_load_home(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
+    s.loading_page = true
+    let _ = api_req.send(.LoadHome)
+}
+
+priv fn start_load_explore(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
+    s.loading_page = true
+    let _ = api_req.send(.LoadExplore)
+}
+
+priv fn start_load_library(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
+    if !s.is_authenticated() {
+        s.loading_page = false
+        s.library_shelves.clear()
+        return
+    }
+    s.loading_page = true
+    let _ = api_req.send(.LoadLibrary)
+}
+
+priv fn start_load_liked(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
+    if !s.is_authenticated() {
+        s.loading_page = false
+        s.liked_detail = .None
+        return
+    }
+    s.loading_page = true
+    let _ = api_req.send(.LoadLikedSongs)
+}
+
+priv fn open_collection_page(mut s: AppState, browse_id: str, api_req: std.sync.Channel<WorkReq>) {
+    s.nav_history.push((s.page, s.active_collection_id.clone()))
+    s.page = .Collection
+    s.active_collection_id = browse_id.clone()
+    s.collection_detail = .None
+    s.loading_page = true
+    let _ = api_req.send(.LoadCollection { browse_id: browse_id.clone() })
+}
+
+priv fn run_search_query(mut s: AppState, query: str, api_req: std.sync.Channel<WorkReq>) {
+    let trimmed: str = query.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if s.page != .Search {
+        s.nav_history.push((s.page, s.active_collection_id.clone()))
+    }
+    s.page = .Search
+    s.search_query = trimmed.clone()
+    s.loading_page = true
+    let _ = api_req.send(.Search { query: move trimmed, filter: s.search_filter })
+}
+
+priv fn refresh_current_page(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
+    match s.page {
+        .Home => start_load_home(mut s, api_req),
+        .Explore => start_load_explore(mut s, api_req),
+        .Library => start_load_library(mut s, api_req),
+        .LikedSongs => start_load_liked(mut s, api_req),
+        .Search => {
+            if !s.search_query.is_empty() {
+                let q: str = s.search_query.clone()
+                run_search_query(mut s, q, api_req)
+            }
+        }
+        .Collection => {
+            if !s.active_collection_id.is_empty() {
+                s.loading_page = true
+                let bid: str = s.active_collection_id.clone()
+                let _ = api_req.send(.LoadCollection { browse_id: move bid })
+            }
+        }
+    }
+}
+
+priv fn play_queue_at(
+    mut s: AppState,
+    index: u64,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+) needs { ytm_native.YtmSys } {
+    if index >= s.queue.len() {
+        return
+    }
+    let track: ytm_core.Track = s.queue[index].clone()
+    s.queue_index = .Some(index)
+    s.play_seq += 1u64
+    let seq: u64 = s.play_seq
+    s.prefetched_video_id = .None
+    s.lyrics = .None
+    s.lyrics_video_id = track.video_id.clone()
+    s.lyrics_browse_id = .None
+    s.lyrics_loading = true
+    s.status_banner = .None
+    s.is_buffering = true
+    s.position_secs = 0.0
+    s.duration_secs = if track.duration_secs is .Some(d) { d.to_f64() } else { 0.0 }
+    s.seeking = false
+
+    let album_name: str = track.album ?? ""
+    let cover_url: str = safe_smtc_cover_url(track.high_res_thumbnail())
+    ytm_native.os_smtc_update_metadata(track.title, track.artist, album_name, cover_url, s.duration_secs)
+    ytm_native.os_tray_set_tooltip("${track.title} — ${track.artist} | Heartbeat")
+
+    prefetch_queue_art(mut s, art_req)
+
+    let vid: str = track.video_id.clone()
+    let pid: Option<str> = track.playlist_id.clone()
+    let _ = api_req.send(.ResolveAndPlay { play_seq: seq, track: move track })
+    let _ = api_req.send(.FetchUpNext { video_id: move vid, playlist_id: move pid })
+}
+
+priv fn play_track_list(
+    mut s: AppState,
+    move tracks: Vec<ytm_core.Track>,
+    start_idx: u64,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+) needs { ytm_native.YtmSys } {
+    if tracks.is_empty() {
+        return
+    }
+    let last: u64 = tracks.len() - 1u64
+    let idx: u64 = if start_idx > last { last } else { start_idx }
+    s.queue = move tracks
+    play_queue_at(mut s, idx, api_req, art_req)
+}
+
+priv fn peek_next_index(s: AppState) -> Option<u64> {
+    let n: u64 = s.queue.len()
+    if n == 0u64 {
+        return .None
+    }
+    let .Some(cur) = s.queue_index else {
+        return .None
+    }
+    if s.config.repeat == .One {
+        return .Some(cur)
+    }
+    if cur + 1u64 < n {
+        .Some(cur + 1u64)
+    } else if s.config.repeat == .All {
+        .Some(0u64)
+    } else {
+        .None
+    }
+}
+
+priv fn play_next_track(
+    mut s: AppState,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+) needs { ytm_native.YtmSys } {
+    let n: u64 = s.queue.len()
+    if n == 0u64 {
+        return
+    }
+    if s.config.shuffle && n > 1u64 {
+        let cur: u64 = s.queue_index ?? 0u64
+        let nxt: u64 = next_rand_u64(mut s) % n
+        if nxt == cur {
+            nxt = (cur + 1u64) % n
+        }
+        play_queue_at(mut s, nxt, api_req, art_req)
+        return
+    }
+    if s.queue_index is .Some(cur) {
+        if cur + 1u64 < n {
+            play_queue_at(mut s, cur + 1u64, api_req, art_req)
+        } else if s.config.repeat == .All {
+            play_queue_at(mut s, 0u64, api_req, art_req)
+        }
+    }
+}
+
+priv fn play_prev_track(
+    mut s: AppState,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+) needs { ytm_native.YtmSys } {
+    if s.position_secs > 3.0 {
+        ytm_native.audio_seek(0.0)
+        s.position_secs = 0.0
+        ytm_native.os_smtc_update_playback(s.is_playing, 0.0, s.current_duration_secs())
+        return
+    }
+    if s.queue_index is .Some(cur) {
+        if cur > 0u64 {
+            play_queue_at(mut s, cur - 1u64, api_req, art_req)
+        } else if s.config.repeat == .All && !s.queue.is_empty() {
+            play_queue_at(mut s, s.queue.len() - 1u64, api_req, art_req)
+        } else {
+            ytm_native.audio_seek(0.0)
+            s.position_secs = 0.0
+            ytm_native.os_smtc_update_playback(s.is_playing, 0.0, s.current_duration_secs())
+        }
+    }
+}
+
+priv fn set_volume_live(mut s: AppState, vol: f32) needs { ytm_native.YtmSys } {
+    let clamped: f32 = std.num.clamp<f32>(vol, 0.0f32, 1.0f32)
+    s.config.volume = clamped
+    if clamped > 0.0f32 && s.config.muted {
+        s.config.muted = false
+        ytm_native.audio_set_muted(false)
+    }
+    ytm_native.audio_set_volume(clamped)
+}
+
+priv fn set_volume_and_save(mut s: AppState, vol: f32) needs { ytm_native.YtmSys, std.sys.Fs } {
+    set_volume_live(mut s, vol)
+    ytm_client.save_config(s.config)
+}
+
+priv fn toggle_mute_and_save(mut s: AppState) needs { ytm_native.YtmSys, std.sys.Fs } {
+    s.config.muted = !s.config.muted
+    ytm_native.audio_set_muted(s.config.muted)
+    ytm_client.save_config(s.config)
+}
+
+priv fn toggle_like_status(
+    mut s: AppState,
+    target: ytm_core.LikeStatus,
+    api_req: std.sync.Channel<WorkReq>,
+) {
+    let .Some(track) = s.current_track() else {
+        return
+    }
+    if !s.is_authenticated() {
+        s.show_auth_modal = true
+        s.auth_error = .None
+        return
+    }
+    let next_st: ytm_core.LikeStatus = if track.like_status == target {
+        .Indifferent
+    } else {
+        target
+    }
+    let _ = api_req.send(.SetLike { video_id: track.video_id.clone(), status: next_st })
+}
+
+priv fn activate_shelf_item(
+    mut s: AppState,
+    shelves: Vec<ytm_core.Shelf>,
+    shelf_idx: u64,
+    item_idx: u64,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+) needs { ytm_native.YtmSys } {
+    if shelf_idx >= shelves.len() {
+        return
+    }
+    let shelf: ytm_core.Shelf = shelves[shelf_idx].clone()
+    if item_idx >= shelf.items.len() {
+        return
+    }
+    let item: ytm_core.BrowseItem = shelf.items[item_idx].clone()
+    match item.target {
+        .Watch { .. } => {
+            if item.track is .Some(track) {
+                let sibs: Vec<ytm_core.Track> = []
+                let start_pos: u64 = 0u64
+                for bi in shelf.items {
+                    if bi.track is .Some(t) {
+                        if t.video_id == track.video_id {
+                            start_pos = sibs.len()
+                        }
+                        sibs.push(t.clone())
+                    }
+                }
+                if sibs.len() > 1u64 {
+                    play_track_list(mut s, move sibs, start_pos, api_req, art_req)
+                } else {
+                    let single: Vec<ytm_core.Track> = [track.clone()]
+                    play_track_list(mut s, move single, 0u64, api_req, art_req)
+                }
+            }
+        }
+        .Browse { browse_id } => {
+            open_collection_page(mut s, browse_id, api_req)
+        }
+    }
+}
+
+priv fn active_collection_for_page(s: AppState) -> Option<ytm_core.CollectionDetail> {
+    match s.page {
+        .LikedSongs => s.liked_detail.clone(),
+        .Collection => s.collection_detail.clone(),
+        _ => .None,
+    }
+}
+
+priv fn handle_work_resp(
+    mut s: AppState,
+    move resp: WorkResp,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+) needs { ytm_native.YtmSys } {
+    match move resp {
+        .HomeLoaded { result } => {
+            if s.page == .Home {
+                s.loading_page = false
+            }
+            match move result {
+                .Ok(shelves) => {
+                    s.home_shelves = move shelves
+                    s.status_banner = .None
+                    prefetch_shelves_art(mut s, s.home_shelves.clone(), art_req)
+                }
+                .Err(e) => {
+                    s.status_banner = .Some("Home load failed: $e")
+                }
+            }
+        }
+        .ExploreLoaded { result } => {
+            if s.page == .Explore {
+                s.loading_page = false
+            }
+            match move result {
+                .Ok(shelves) => {
+                    s.explore_shelves = move shelves
+                    s.status_banner = .None
+                    prefetch_shelves_art(mut s, s.explore_shelves.clone(), art_req)
+                }
+                .Err(e) => {
+                    s.status_banner = .Some("Explore load failed: $e")
+                }
+            }
+        }
+        .LibraryLoaded { result } => {
+            if s.page == .Library {
+                s.loading_page = false
+            }
+            match move result {
+                .Ok(shelves) => {
+                    s.library_shelves = move shelves
+                    s.status_banner = .None
+                    prefetch_shelves_art(mut s, s.library_shelves.clone(), art_req)
+                }
+                .Err(e) => {
+                    s.status_banner = .Some("Library load failed: $e")
+                }
+            }
+        }
+        .LikedLoaded { result } => {
+            if s.page == .LikedSongs {
+                s.loading_page = false
+            }
+            match move result {
+                .Ok(col) => {
+                    prefetch_collection_art(mut s, col.clone(), art_req)
+                    s.liked_detail = .Some(move col)
+                    s.status_banner = .None
+                }
+                .Err(e) => {
+                    s.status_banner = .Some("Liked Songs load failed: $e")
+                }
+            }
+        }
+        .CollectionLoaded { browse_id, result } => {
+            if s.active_collection_id != browse_id {
+                return
+            }
+            if s.page == .Collection {
+                s.loading_page = false
+            }
+            match move result {
+                .Ok(col) => {
+                    prefetch_collection_art(mut s, col.clone(), art_req)
+                    s.collection_detail = .Some(move col)
+                    s.status_banner = .None
+                }
+                .Err(e) => {
+                    s.status_banner = .Some("Collection load failed: $e")
+                }
+            }
+        }
+        .SearchLoaded { query, result } => {
+            if s.page == .Search && s.search_query == query {
+                s.loading_page = false
+                match move result {
+                    .Ok(shelves) => {
+                        s.search_shelves = move shelves
+                        s.status_banner = .None
+                        prefetch_shelves_art(mut s, s.search_shelves.clone(), art_req)
+                    }
+                    .Err(e) => {
+                        s.status_banner = .Some("Search failed: $e")
+                    }
+                }
+            }
+        }
+        .StreamResolved { play_seq, track, stream } => {
+            if play_seq != s.play_seq {
+                return
+            }
+            let dur_secs: f64 = stream.duration_secs ?? (if track.duration_secs is .Some(d) { d.to_f64() } else { 0.0 })
+            if s.queue_index is .Some(idx) && idx < s.queue.len() {
+                if s.queue[idx].video_id == track.video_id {
+                    if s.queue[idx].duration_secs.is_none() && dur_secs > 0.5 {
+                        s.queue[idx].duration_secs = .Some(dur_secs.to_u64())
+                    }
+                    if s.queue[idx].duration_text.is_empty() && dur_secs > 0.5 {
+                        s.queue[idx].duration_text = ytm_core.format_duration(dur_secs)
+                    }
+                }
+            }
+            let clen: u64 = stream.content_length ?? 0u64
+            let gen: u64 = ytm_native.audio_load(
+                stream.url,
+                stream.user_agent,
+                stream.codec_hint,
+                clen,
+                stream.bitrate,
+                dur_secs,
+            )
+            s.active_audio_gen = gen
+            s.duration_secs = dur_secs
+            s.status_banner = .None
+            let album_name: str = track.album ?? ""
+            let cover_url: str = safe_smtc_cover_url(track.high_res_thumbnail())
+            ytm_native.os_smtc_update_metadata(
+                track.title,
+                track.artist,
+                album_name,
+                cover_url,
+                dur_secs,
+            )
+            ytm_native.os_smtc_update_playback(true, 0.0, dur_secs)
+            s.last_smtc_playing = .Some(true)
+            ytm_native.os_tray_set_tooltip("${track.title} — ${track.artist} | Heartbeat")
+        }
+        .StreamError { play_seq, error } => {
+            if play_seq != s.play_seq {
+                return
+            }
+            s.is_buffering = false
+            s.status_banner = .Some("Playback failed: $error")
+        }
+        .UpNextLoaded { video_id, result } => {
+            if move result is .Ok(data) {
+                if data.current_like_status is .Some(like_st) {
+                    if s.queue_index is .Some(idx) && idx < s.queue.len() {
+                        if s.queue[idx].video_id == video_id {
+                            s.queue[idx].like_status = like_st
+                        }
+                    }
+                }
+                if s.config.autoplay_radio && s.queue.len() <= 1u64 && !data.tracks.is_empty() {
+                    for t in move data.tracks {
+                        if t.video_id != video_id {
+                            let exists: bool = for q in s.queue {
+                                if q.video_id == t.video_id {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !exists {
+                                s.queue.push(move t)
+                            }
+                        }
+                    }
+                    prefetch_queue_art(mut s, art_req)
+                }
+                if data.lyrics_browse_id is .Some(lbid) {
+                    s.lyrics_browse_id = .Some(lbid.clone())
+                    s.lyrics_loading = true
+                    let _ = api_req.send(.FetchLyrics {
+                        video_id: video_id.clone(),
+                        browse_id: move lbid,
+                    })
+                } else {
+                    s.lyrics = .None
+                    s.lyrics_loading = false
+                }
+            }
+        }
+        .LyricsLoaded { video_id, result } => {
+            if s.current_track() is .Some(cur) && cur.video_id == video_id {
+                s.lyrics_loading = false
+                s.lyrics = match move result {
+                    .Ok(opt) => move opt,
+                    .Err(_) => .None,
+                }
+            }
+        }
+        .LikeUpdated { video_id, status, result } => {
+            match move result {
+                .Err(e) => {
+                    s.status_banner = .Some(move e)
+                }
+                .Ok(()) => {
+                    for i in 0u64..s.queue.len() {
+                        if s.queue[i].video_id == video_id {
+                            s.queue[i].like_status = status
+                        }
+                    }
+                }
+            }
+        }
+        .AccountLoaded { info } => {
+            if info is .Some(acc) {
+                if acc.avatar_url is .Some(av) && !av.is_empty() {
+                    request_art(mut s, av.clone(), 96u32, art_req)
+                }
+                s.account_info = .Some(move acc)
+            } else {
+                s.account_info = .None
+            }
+        }
+        .AuthSucceeded { session } => {
+            s.auth_busy = false
+            s.session = .Some(move session)
+            s.show_auth_modal = false
+            s.auth_error = .None
+            s.cookie_input_text = ""
+            s.status_banner = .Some("Signed in to YouTube Music.")
+            let _ = api_req.send(.FetchAccountInfo)
+            refresh_current_page(mut s, api_req)
+        }
+        .AuthFailed { error } => {
+            s.auth_busy = false
+            s.auth_error = .Some(move error)
+        }
+        .ArtDecoded { art } => {
+            s.art.enqueue_decoded(move art)
+        }
+        .ArtFailed { url } => {
+            s.art.mark_failed(url)
+        }
+        .StatusNote { text } => {
+            s.status_banner = .Some(move text)
+        }
+    }
+}
+
+priv fn handle_os_command(
+    mut s: AppState,
+    cmd: ytm_native.OsCommand,
+    mut cmds: ui.Cmds<Msg>,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+) needs { ytm_native.YtmSys, std.sys.Fs } {
+    match cmd {
+        .Play => {
+            ytm_native.audio_play()
+        }
+        .Pause => {
+            ytm_native.audio_pause()
+        }
+        .TogglePlayPause => {
+            if s.current_track().is_some() {
+                if s.is_playing {
+                    ytm_native.audio_pause()
+                } else {
+                    ytm_native.audio_play()
+                }
+            } else if !s.queue.is_empty() {
+                play_queue_at(mut s, 0u64, api_req, art_req)
+            }
+        }
+        .Next => {
+            play_next_track(mut s, api_req, art_req)
+        }
+        .Previous => {
+            play_prev_track(mut s, api_req, art_req)
+        }
+        .Stop => {
+            ytm_native.audio_stop()
+            ytm_native.os_smtc_set_stopped()
+            s.last_smtc_playing = .None
+            ytm_native.os_tray_set_tooltip(APP_WINDOW_TITLE)
+        }
+        .SeekSecs { secs } => {
+            let clamped: f64 = if secs < 0.0 { 0.0 } else { secs }
+            ytm_native.audio_seek(clamped)
+            s.position_secs = clamped
+            ytm_native.os_smtc_update_playback(s.is_playing, clamped, s.current_duration_secs())
+        }
+        .SeekRelativeSecs { delta } => {
+            let dur: f64 = s.current_duration_secs()
+            let next_pos: f64 = s.position_secs + delta
+            let clamped: f64 = if next_pos < 0.0 {
+                0.0
+            } else if dur > 0.5 && next_pos > dur {
+                dur
+            } else {
+                next_pos
+            }
+            ytm_native.audio_seek(clamped)
+            s.position_secs = clamped
+            ytm_native.os_smtc_update_playback(s.is_playing, clamped, dur)
+        }
+        .VolumeDelta { delta } => {
+            set_volume_and_save(mut s, s.config.volume + delta)
+        }
+        .ToggleMute => {
+            toggle_mute_and_save(mut s)
+        }
+        .ShowWindow => {
+            ytm_native.os_show_window()
+        }
+        .ToggleWindowVisibility => {
+            if ytm_native.os_is_window_visible() {
+                ytm_native.os_hide_window()
+            } else {
+                ytm_native.os_show_window()
+            }
+        }
+        .Quit => {
+            s.quit_requested = true
+            ytm_native.os_allow_quit(true)
+            ytm_client.save_config(s.config)
+            ytm_native.audio_stop()
+            cmds.quit()
+        }
+    }
+}
+
+priv fn on_tick(
+    mut s: AppState,
+    mut cmds: ui.Cmds<Msg>,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+    resp_ch: std.sync.Channel<WorkResp>,
+) needs { ytm_native.YtmSys, std.sys.Fs } {
+    s.tick_count += 1u64
+
+    // 1. Drain all background worker responses (API + decoded artwork)
+    loop {
+        match resp_ch.try_recv() {
+            .Ok(resp) => handle_work_resp(mut s, move resp, api_req, art_req),
+            .Err(_) => break,
+        }
+    }
+
+    // 2. Drain Windows OS events (SMTC, System Tray, Global Hotkeys)
+    loop {
+        if ytm_native.os_poll_command() is .Some(cmd) {
+            handle_os_command(mut s, cmd, mut cmds, api_req, art_req)
+        } else {
+            break
+        }
+    }
+
+    // 3. Drain Windows wheel events over the bottom-right volume bar region (260px + 20px right pad)
+    loop {
+        if ytm_native.os_poll_wheel() is .Some(ev) {
+            if !s.show_auth_modal && ev.delta != 0 {
+                let x: f32 = ev.x_dip.to_f32()
+                let y: f32 = ev.y_dip.to_f32()
+                if x >= (s.viewport_w - 280.0) && y >= (s.viewport_h - 88.0) {
+                    let raw_step: f32 = (ev.delta.to_f32() / 120.0) * 0.04f32
+                    let step: f32 = std.num.clamp<f32>(raw_step, -0.25f32, 0.25f32)
+                    set_volume_and_save(mut s, s.config.volume + step)
+                }
+            }
+        } else {
+            break
+        }
+    }
+
+    // 4. Poll lock-free native audio telemetry (skip string allocations when paused/stopped idle)
+    s.last_window_visible = ytm_native.os_is_window_visible()
+    let playing_now: bool = ytm_native.YtmSys.audio_is_playing() != 0
+    let buffering_now: bool = ytm_native.YtmSys.audio_is_buffering() != 0
+    let finished_gen_now: u64 = ytm_native.YtmSys.audio_finished_generation()
+    let need_full_snap: bool = playing_now
+        || buffering_now
+        || playing_now != s.is_playing
+        || buffering_now != s.is_buffering
+        || finished_gen_now != s.last_finished_gen
+        || (s.active_audio_gen > 0u64 && s.codec_label.is_empty())
+
+    let pos_secs: f64 = s.position_secs
+    if need_full_snap {
+        let snap: ytm_native.AudioSnapshot = ytm_native.audio_snapshot()
+        pos_secs = snap.position_ms.to_f64() / 1000.0
+        let dur_secs: f64 = snap.duration_ms.to_f64() / 1000.0
+
+        if !snap.last_error.is_empty() && snap.last_error != s.last_audio_error {
+            s.last_audio_error = snap.last_error.clone()
+            s.status_banner = .Some(snap.last_error.clone())
+        }
+
+        s.is_playing = snap.playing
+        s.is_buffering = snap.buffering
+        s.position_secs = pos_secs
+        if dur_secs > 0.1 {
+            s.duration_secs = dur_secs
+        }
+        s.peak_level = std.num.clamp<f32>(snap.peak, 0.0f32, 1.0f32)
+        s.codec_label = move snap.codec_label
+        finished_gen_now = snap.finished_generation
+    } else {
+        s.peak_level = 0.0f32
+    }
+
+    let eff_dur: f64 = s.current_duration_secs()
+    if s.last_window_visible && s.is_playing && !s.seeking {
+        let diff: f64 = pos_secs - s.last_ui_pos_secs
+        let abs_diff: f64 = if diff < 0.0 { -diff } else { diff }
+        if abs_diff >= 0.25 {
+            s.last_ui_pos_secs = pos_secs
+        }
+    }
+
+    // 5. Prefetch next track stream URL at 75% progress for zero-latency transitions
+    if s.is_playing && eff_dur > 10.0 && (pos_secs / eff_dur) >= 0.75 {
+        if peek_next_index(s) is .Some(next_idx) && next_idx < s.queue.len() {
+            let next_vid: str = s.queue[next_idx].video_id.clone()
+            let already: bool = if s.prefetched_video_id is .Some(p) { p == next_vid } else { false }
+            if !already {
+                s.prefetched_video_id = .Some(next_vid.clone())
+                let _ = api_req.send(.PrefetchNext { video_id: move next_vid })
+            }
+        }
+    }
+
+    // 6. Auto-advance when current track finishes
+    if finished_gen_now > 0u64
+        && finished_gen_now == s.active_audio_gen
+        && finished_gen_now != s.last_finished_gen
+    {
+        s.last_finished_gen = finished_gen_now
+        if s.config.repeat == .One {
+            if s.queue_index is .Some(cur) {
+                play_queue_at(mut s, cur, api_req, art_req)
+            }
+        } else {
+            play_next_track(mut s, api_req, art_req)
+        }
+    }
+
+    // 7. Sync Windows SMTC ONLY on play/pause state transitions
+    if s.current_track().is_some() {
+        let changed_smtc: bool = match s.last_smtc_playing {
+            .Some(prev) => prev != s.is_playing,
+            .None => true,
+        }
+        if changed_smtc {
+            s.last_smtc_playing = .Some(s.is_playing)
+            ytm_native.os_smtc_update_playback(s.is_playing, pos_secs, eff_dur)
+        }
+    }
+}
+
+/// Primary state transition handler for all UI and timer messages.
+pub fn AppState.handle(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    api_req: std.sync.Channel<WorkReq>,
+    art_req: std.sync.Channel<ArtReq>,
+    auth_req: std.sync.Channel<AuthReq>,
+    resp_ch: std.sync.Channel<WorkResp>,
+) needs { ytm_native.YtmSys, std.sys.Fs } {
+    match move msg {
+        .Noop => ()
+        .Tick => {
+            on_tick(mut s, mut cmds, api_req, art_req, resp_ch)
+        }
+        .SelectPage { page } => {
+            if s.page == page {
+                return
+            }
+            s.nav_history.clear()
+            s.page = page
+            s.loading_page = false
+            match page {
+                .Home => {
+                    if s.home_shelves.is_empty() {
+                        start_load_home(mut s, api_req)
+                    } else {
+                        prefetch_shelves_art(mut s, s.home_shelves.clone(), art_req)
+                    }
+                }
+                .Explore => {
+                    if s.explore_shelves.is_empty() {
+                        start_load_explore(mut s, api_req)
+                    } else {
+                        prefetch_shelves_art(mut s, s.explore_shelves.clone(), art_req)
+                    }
+                }
+                .Library => start_load_library(mut s, api_req),
+                .LikedSongs => start_load_liked(mut s, api_req),
+                .Search => {
+                    prefetch_shelves_art(mut s, s.search_shelves.clone(), art_req)
+                }
+                .Collection => ()
+            }
+        }
+        .GoBack => {
+            let prev_opt: Option<(ytm_core.NavPage, str)> = try {
+                .Some(s.nav_history.pop()?)
+            } catch {
+                std.NotFound {} => .None
+            }
+            if move prev_opt is .Some((prev_page, prev_col_id)) {
+                s.page = prev_page
+                s.active_collection_id = prev_col_id.clone()
+                s.loading_page = false
+                if prev_page == .Collection && !prev_col_id.is_empty() {
+                    let matches: bool = if s.collection_detail is .Some(col) {
+                        col.browse_id == prev_col_id
+                    } else {
+                        false
+                    }
+                    if !matches {
+                        s.collection_detail = .None
+                        s.loading_page = true
+                        let _ = api_req.send(.LoadCollection { browse_id: move prev_col_id })
+                        return
+                    }
+                }
+                prefetch_active_page_art(mut s, art_req)
+            }
+        }
+        .RefreshPage => {
+            refresh_current_page(mut s, api_req)
+        }
+        .OpenCollection { browse_id } => {
+            open_collection_page(mut s, browse_id, api_req)
+        }
+        .ClickShelfItem { shelf_idx, item_idx } => {
+            let shelves: Vec<ytm_core.Shelf> = match s.page {
+                .Home => s.home_shelves.clone(),
+                .Explore => s.explore_shelves.clone(),
+                .Library => s.library_shelves.clone(),
+                .Search => s.search_shelves.clone(),
+                _ => [],
+            }
+            activate_shelf_item(mut s, shelves, shelf_idx, item_idx, api_req, art_req)
+        }
+        .ClickCollectionTrack { track_idx } => {
+            if active_collection_for_page(s) is .Some(col) {
+                play_track_list(mut s, move col.tracks, track_idx, api_req, art_req)
+            }
+        }
+        .ClickCollectionExtraItem { shelf_idx, item_idx } => {
+            if active_collection_for_page(s) is .Some(col) {
+                activate_shelf_item(mut s, col.extra_shelves, shelf_idx, item_idx, api_req, art_req)
+            }
+        }
+        .PlayAllCollection => {
+            if active_collection_for_page(s) is .Some(col) {
+                play_track_list(mut s, move col.tracks, 0u64, api_req, art_req)
+            }
+        }
+        .ShuffleCollection => {
+            if active_collection_for_page(s) is .Some(col) {
+                if !col.tracks.is_empty() {
+                    s.config.shuffle = true
+                    ytm_client.save_config(s.config)
+                    let start: u64 = if col.tracks.len() > 1u64 {
+                        next_rand_u64(mut s) % col.tracks.len()
+                    } else {
+                        0u64
+                    }
+                    play_track_list(mut s, move col.tracks, start, api_req, art_req)
+                }
+            }
+        }
+        .SearchInput { text } => {
+            s.search_input_text = move text
+        }
+        .SubmitSearch => {
+            let q: str = s.search_input_text.trim()
+            if !q.is_empty() {
+                run_search_query(mut s, q, api_req)
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .SelectSearchFilter { filter } => {
+            s.search_filter = filter
+            let q: str = if !s.search_query.is_empty() {
+                s.search_query.clone()
+            } else {
+                s.search_input_text.trim()
+            }
+            if !q.is_empty() {
+                run_search_query(mut s, q, api_req)
+            }
+        }
+        .PlayQueueIndex { index } => {
+            play_queue_at(mut s, index, api_req, art_req)
+        }
+        .TogglePlayPause => {
+            if s.current_track().is_some() {
+                if s.is_playing {
+                    ytm_native.audio_pause()
+                } else {
+                    ytm_native.audio_play()
+                }
+            } else if !s.queue.is_empty() {
+                play_queue_at(mut s, 0u64, api_req, art_req)
+            }
+        }
+        .NextTrack => {
+            play_next_track(mut s, api_req, art_req)
+        }
+        .PrevTrack => {
+            play_prev_track(mut s, api_req, art_req)
+        }
+        .SeekStart { ratio } => {
+            let dur: f64 = s.current_duration_secs()
+            if dur > 0.5 {
+                let r: f64 = std.num.clamp<f32>(ratio, 0.0f32, 1.0f32).to_f64()
+                s.seeking = true
+                s.seek_preview_secs = r * dur
+            }
+        }
+        .SeekMove { ratio } => {
+            let dur: f64 = s.current_duration_secs()
+            if s.seeking && dur > 0.5 {
+                let r: f64 = std.num.clamp<f32>(ratio, 0.0f32, 1.0f32).to_f64()
+                s.seek_preview_secs = r * dur
+            }
+        }
+        .SeekEnd { ratio } => {
+            let dur: f64 = s.current_duration_secs()
+            if dur > 0.5 {
+                let r: f64 = std.num.clamp<f32>(ratio, 0.0f32, 1.0f32).to_f64()
+                let target: f64 = r * dur
+                s.seeking = false
+                s.position_secs = target
+                ytm_native.audio_seek(target)
+                ytm_native.os_smtc_update_playback(s.is_playing, target, dur)
+            } else {
+                s.seeking = false
+            }
+        }
+        .SeekCancel => {
+            s.seeking = false
+        }
+        .SeekRelative { delta } => {
+            if s.current_track().is_some() {
+                let dur: f64 = s.current_duration_secs()
+                let next_pos: f64 = s.position_secs + delta
+                let clamped: f64 = if next_pos < 0.0 {
+                    0.0
+                } else if dur > 0.5 && next_pos > dur {
+                    dur
+                } else {
+                    next_pos
+                }
+                s.position_secs = clamped
+                ytm_native.audio_seek(clamped)
+                ytm_native.os_smtc_update_playback(s.is_playing, clamped, dur)
+            }
+        }
+        .VolumeDrag { ratio } => {
+            s.dragging_volume = true
+            set_volume_live(mut s, ratio)
+        }
+        .VolumeCommit { ratio } => {
+            s.dragging_volume = false
+            set_volume_and_save(mut s, ratio)
+        }
+        .VolumeDelta { delta } => {
+            set_volume_and_save(mut s, s.config.volume + delta)
+        }
+        .ToggleMute => {
+            toggle_mute_and_save(mut s)
+        }
+        .ToggleShuffle => {
+            s.config.shuffle = !s.config.shuffle
+            ytm_client.save_config(s.config)
+        }
+        .CycleRepeat => {
+            s.config.repeat = s.config.repeat.cycle()
+            ytm_client.save_config(s.config)
+        }
+        .ToggleLike => {
+            toggle_like_status(mut s, .Like, api_req)
+        }
+        .ToggleDislike => {
+            toggle_like_status(mut s, .Dislike, api_req)
+        }
+        .ToggleDrawer => {
+            s.show_drawer = !s.show_drawer
+            if s.show_drawer {
+                prefetch_queue_art(mut s, art_req)
+            }
+        }
+        .SelectDrawerTab { tab } => {
+            s.drawer_tab = tab
+        }
+        .OpenAuthModal => {
+            s.show_auth_modal = true
+            s.auth_error = .None
+        }
+        .CloseAuthModal => {
+            s.show_auth_modal = false
+            s.auth_error = .None
+            s.cookie_input_text = ""
+            cmds.focus(ui.Id.none())
+        }
+        .StartGoogleSignIn => {
+            if !s.auth_busy {
+                s.auth_busy = true
+                s.auth_error = .None
+                let _ = auth_req.send(.GoogleSignIn)
+            }
+        }
+        .CookieInput { text } => {
+            s.cookie_input_text = move text
+        }
+        .PasteCookieClipboard => {
+            if ytm_native.get_clipboard_text() is .Some(clip) {
+                s.cookie_input_text = move clip
+                s.auth_error = .None
+            } else {
+                s.auth_error = .Some("Clipboard does not contain text.")
+            }
+        }
+        .SubmitCookies => {
+            match ytm_core.AuthSession.from_cookie_header(s.cookie_input_text) {
+                .Ok(sess) => {
+                    let _ = ytm_client.save_session(sess)
+                    let _ = api_req.send(.SetSession { session: .Some(sess.clone()) })
+                    s.session = .Some(move sess)
+                    s.show_auth_modal = false
+                    s.auth_error = .None
+                    s.cookie_input_text = ""
+                    s.status_banner = .Some("Connected via YouTube Music cookies.")
+                    let _ = api_req.send(.FetchAccountInfo)
+                    refresh_current_page(mut s, api_req)
+                    cmds.focus(ui.Id.none())
+                }
+                .Err(e) => {
+                    s.auth_error = .Some(move e)
+                }
+            }
+        }
+        .SignOut => {
+            ytm_client.clear_saved_session()
+            let _ = api_req.send(.SetSession { session: .None })
+            s.session = .None
+            s.account_info = .None
+            s.library_shelves.clear()
+            s.liked_detail = .None
+            s.status_banner = .Some("Signed out of YouTube Music.")
+            refresh_current_page(mut s, api_req)
+        }
+        .ToggleMinimizeToTray => {
+            s.config.minimize_to_tray = !s.config.minimize_to_tray
+            ytm_native.os_set_minimize_to_tray(s.config.minimize_to_tray)
+            ytm_client.save_config(s.config)
+        }
+        .HideToTray => {
+            ytm_native.os_hide_window()
+        }
+        .DismissBanner => {
+            s.status_banner = .None
+        }
+        .FocusSearch => {
+            cmds.focus(search_input_id())
+        }
+        .BlurInputs => {
+            cmds.focus(ui.Id.none())
+        }
+        .QuitApp => {
+            s.quit_requested = true
+            ytm_native.os_allow_quit(true)
+            ytm_client.save_config(s.config)
+            ytm_native.audio_stop()
+            cmds.quit()
+        }
+    }
+}

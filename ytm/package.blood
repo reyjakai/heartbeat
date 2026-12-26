@@ -1,0 +1,8 @@
+Package {
+    name: "ytm_client"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ytm_core" }
+        Dep { name: "ytm_native", allow_ffi: true }
+    ]
+}

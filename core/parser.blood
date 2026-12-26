@@ -1,0 +1,1367 @@
+namespace ytm_core;
+
+// ---------------------------------------------------------------------------
+// Internal JSON navigation helpers over `std.json.DocNode`
+// ---------------------------------------------------------------------------
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jptr_visit<T>(cur: std.json.DocNode, path: str, start: u64, f: std.json.DocNode -> T) -> Option<T> {
+    let n: u64 = path.len()
+    if start >= n {
+        return .Some(f(cur))
+    }
+    let end: u64 = start
+    while end < n && path.byte(end) != '/' {
+        end += 1u64
+    }
+    let seg: view str = path[start..end]
+    let next_start: u64 = if end < n { end + 1u64 } else { n }
+    if cur.is_array() && is_all_ascii_digits(seg) {
+        let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(seg)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if idx_opt is .Some(idx) && cur.at(idx) is .Some(next) {
+            return jptr_visit<T>(next, path, next_start, f)
+        }
+        return .None
+    }
+    if cur.get(seg) is .Some(next) {
+        return jptr_visit<T>(next, path, next_start, f)
+    }
+    .None
+}
+
+/// Walks a slash-delimited JSON pointer (e.g. `"/a/b/0/c"`) from `root` and applies `f` to the target node.
+priv fn jptr_map<T>(root: std.json.DocNode, path: str, f: std.json.DocNode -> T) -> Option<T> {
+    let start: u64 = if path.len() > 0u64 && path.byte(0u64) == '/' { 1u64 } else { 0u64 }
+    jptr_visit<T>(root, path, start, f)
+}
+
+priv fn jptr_str(root: std.json.DocNode, path: str) -> Option<str> {
+    if jptr_map<Option<str>>(root, path, { n => n.as_str() }) is .Some(inner) {
+        inner
+    } else {
+        .None
+    }
+}
+
+priv fn jptr_runs(root: std.json.DocNode, path: str) -> Option<str> {
+    jptr_map<str>(root, path, { n => runs_text(n) })
+}
+
+priv fn jptr_thumb(root: std.json.DocNode, path: str) -> Option<str> {
+    jptr_map<str>(root, path, { n => best_thumbnail(n) })
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn runs_text(val: std.json.DocNode) -> str {
+    if val.get("simpleText") is .Some(st) && st.as_str() is .Some(s) {
+        return s
+    }
+    if val.get("runs") is .Some(runs) && runs.is_array() {
+        let out: str = ""
+        let it: std.json.DocElems = runs.elems()
+        while it.next(runs) is .Some(run) {
+            if run.get("text") is .Some(t) && t.as_str() is .Some(txt) {
+                out.push(txt)
+            }
+        }
+        return out
+    }
+    ""
+}
+
+priv fn best_thumbnail_array(arr: std.json.DocNode) -> str {
+    if !arr.is_array() {
+        return ""
+    }
+    let count: u64 = arr.len()
+    if count == 0u64 {
+        return ""
+    }
+    if arr.at(count - 1u64) is .Some(last) && last.get("url") is .Some(u) && u.as_str() is .Some(url) {
+        return url
+    }
+    ""
+}
+
+priv fn best_thumbnail(val: std.json.DocNode) -> str {
+    if jptr_map<str>(val, "/musicThumbnailRenderer/thumbnail/thumbnails", { a => best_thumbnail_array(a) }) is .Some(u) && !u.is_empty() {
+        return u
+    }
+    if jptr_map<str>(val, "/thumbnail/thumbnails", { a => best_thumbnail_array(a) }) is .Some(u) && !u.is_empty() {
+        return u
+    }
+    if val.get("thumbnails") is .Some(a) {
+        return best_thumbnail_array(a)
+    }
+    ""
+}
+
+priv fn extract_like_status(val: std.json.DocNode) -> LikeStatus {
+    let s_opt: Option<str> = if jptr_str(val, "/menu/menuRenderer/topLevelButtons/0/likeButtonRenderer/likeStatus") is .Some(s) {
+        .Some(move s)
+    } else if val.get("likeStatus") is .Some(n) && n.as_str() is .Some(s) {
+        .Some(move s)
+    } else {
+        .None
+    }
+    if s_opt is .Some(s) {
+        if s == "LIKE" {
+            return .Like
+        } else if s == "DISLIKE" {
+            return .Dislike
+        }
+    }
+    .Indifferent
+}
+
+priv fn first_bullet_part(s: str, fallback: str) -> str {
+    let parts: Vec<str> = s.split("\u{2022}")
+    if parts.len() > 0u64 {
+        let first: str = parts[0u64].trim()
+        return first
+    }
+    fallback.clone()
+}
+
+priv fn second_or_first_bullet_part(s: str, fallback: str) -> str {
+    let parts: Vec<str> = s.split("\u{2022}")
+    if parts.len() > 1u64 {
+        return parts[1u64].trim()
+    }
+    if parts.len() > 0u64 {
+        return parts[0u64].trim()
+    }
+    fallback.clone()
+}
+
+priv fn is_metadata_noise(lower: str) -> bool {
+    lower == "song"
+        || lower == "video"
+        || lower == "album"
+        || lower == "single"
+        || lower == "ep"
+        || lower == "artist"
+        || lower == "playlist"
+        || lower.contains("plays")
+        || lower.contains("views")
+        || lower.contains("subscribers")
+        || lower.contains("monthly audience")
+}
+
+// ---------------------------------------------------------------------------
+// Renderer parsers
+// ---------------------------------------------------------------------------
+
+priv struct FlexMeta {
+    priv artist_parts: Vec<str>,
+    priv album: Option<str>,
+    priv album_browse_id: Option<str>,
+    priv artist_browse_id: Option<str>,
+    priv duration_text: str,
+    priv subtitle_pieces: Vec<str>,
+}
+
+priv fn collect_flex_text_obj(text_obj: std.json.DocNode, mut meta: FlexMeta) {
+    let full: str = runs_text(text_obj)
+    if !full.is_empty() {
+        meta.subtitle_pieces.push(move full)
+    }
+    if text_obj.get("runs") is .Some(runs) && runs.is_array() {
+        let run_it: std.json.DocElems = runs.elems()
+        while run_it.next(runs) is .Some(run) {
+            let raw_txt: str = if run.get("text") is .Some(tn) && tn.as_str() is .Some(ts) { ts } else { "" }
+            let txt: str = raw_txt.trim()
+            if txt.is_empty() || txt == "\u{2022}" || txt == "\u{00B7}" || txt == "&" || txt == "," {
+                continue
+            }
+            if parse_duration_secs(txt).is_some() {
+                meta.duration_text = txt.clone()
+                continue
+            }
+            if jptr_str(run, "/navigationEndpoint/browseEndpoint/browseId") is .Some(bid) {
+                let page_type: str = if jptr_str(
+                    run,
+                    "/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+                ) is .Some(pts) {
+                    pts
+                } else {
+                    ""
+                }
+                if page_type == "MUSIC_PAGE_TYPE_ALBUM" || bid.starts_with("MPREb_") {
+                    meta.album = .Some(txt.clone())
+                    meta.album_browse_id = .Some(bid.clone())
+                    continue
+                } else if page_type == "MUSIC_PAGE_TYPE_ARTIST" || bid.starts_with("UC") {
+                    meta.artist_parts.push(txt.clone())
+                    if meta.artist_browse_id.is_none() {
+                        meta.artist_browse_id = .Some(bid.clone())
+                    }
+                    continue
+                }
+            }
+            let lower: str = ascii_lower(txt)
+            if is_metadata_noise(lower) {
+                continue
+            }
+            if meta.artist_parts.is_empty() {
+                meta.artist_parts.push(txt.clone())
+            }
+        }
+    }
+}
+
+priv fn parse_responsive_list_item(
+    renderer: std.json.DocNode,
+    fallback_album: Option<str>,
+    fallback_thumb: Option<str>,
+) -> Option<BrowseItem> {
+    let .Some(flex_cols) = renderer.get("flexColumns") else { return .None }
+    if !flex_cols.is_array() || flex_cols.len() == 0u64 {
+        return .None
+    }
+
+    let title: str = if flex_cols.at(0u64) is .Some(c0) && jptr_runs(c0, "/musicResponsiveListItemFlexColumnRenderer/text") is .Some(t) {
+        t
+    } else {
+        ""
+    }
+    if title.is_empty() {
+        return .None
+    }
+
+    let meta: FlexMeta = FlexMeta {
+        artist_parts: Vec.new<str>(),
+        album: if fallback_album is .Some(a) { .Some(a.clone()) } else { .None },
+        album_browse_id: .None,
+        artist_browse_id: .None,
+        duration_text: "",
+        subtitle_pieces: Vec.new<str>(),
+    }
+
+    let col_idx: u64 = 0u64
+    let col_it: std.json.DocElems = flex_cols.elems()
+    while col_it.next(flex_cols) is .Some(col) {
+        if col_idx > 0u64 {
+            let _ = jptr_map<()>(col, "/musicResponsiveListItemFlexColumnRenderer/text", { text_obj =>
+                collect_flex_text_obj(text_obj, mut meta)
+            })
+        }
+        col_idx += 1u64
+    }
+
+    // Check fixedColumns for duration (albums/playlists put duration in fixedColumns)
+    if meta.duration_text.is_empty() {
+        if renderer.get("fixedColumns") is .Some(fixed) && fixed.is_array() {
+            let fix_it: std.json.DocElems = fixed.elems()
+            while fix_it.next(fixed) is .Some(col) {
+                if jptr_runs(col, "/musicResponsiveListItemFixedColumnRenderer/text") is .Some(t) {
+                    if parse_duration_secs(t).is_some() {
+                        meta.duration_text = move t
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let thumb: str = if renderer.get("thumbnail") is .Some(tn) { best_thumbnail(tn) } else { "" }
+    if thumb.is_empty() {
+        if fallback_thumb is .Some(fb) {
+            thumb = fb.clone()
+        }
+    }
+
+    let overlay_vid: Option<str> = jptr_str(
+        renderer,
+        "/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId",
+    )
+    let overlay_pid: Option<str> = jptr_str(
+        renderer,
+        "/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/playlistId",
+    )
+    let col0_vid: Option<str> = if flex_cols.at(0u64) is .Some(c0) {
+        jptr_str(c0, "/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId")
+    } else {
+        .None
+    }
+    let col0_pid: Option<str> = if flex_cols.at(0u64) is .Some(c0) {
+        jptr_str(c0, "/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/playlistId")
+    } else {
+        .None
+    }
+
+    let has_overlay_vid: bool = overlay_vid.is_some()
+    let has_col0_vid: bool = col0_vid.is_some()
+
+    let video_id: Option<str> = if has_overlay_vid {
+        move overlay_vid
+    } else if has_col0_vid {
+        move col0_vid
+    } else {
+        jptr_str(renderer, "/playlistItemData/videoId")
+    }
+
+    let playlist_id: Option<str> = if has_overlay_vid {
+        move overlay_pid
+    } else if has_col0_vid {
+        move col0_pid
+    } else {
+        .None
+    }
+
+    let item_browse_id: Option<str> = jptr_str(renderer, "/navigationEndpoint/browseEndpoint/browseId")
+    let col0_browse_id: Option<str> = if flex_cols.at(0u64) is .Some(c0) {
+        jptr_str(c0, "/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/browseEndpoint/browseId")
+    } else {
+        .None
+    }
+    let has_item_browse: bool = item_browse_id.is_some()
+    let browse_id: Option<str> = if has_item_browse {
+        move item_browse_id
+    } else {
+        move col0_browse_id
+    }
+
+    let subtitle: str = std.text.join(meta.subtitle_pieces, " \u{2022} ")
+    let artist: str = if meta.artist_parts.is_empty() {
+        first_bullet_part(subtitle, "YouTube Music")
+    } else {
+        std.text.join(meta.artist_parts, ", ")
+    }
+
+    // Prefer Browse when the item itself is an album/playlist/artist/browse page
+    // (hover-play overlays on Search -> Albums also carry a watchEndpoint videoId).
+    let is_collection_browse: bool = if browse_id is .Some(bid) {
+        let known_prefix: bool = bid.starts_with("MPREb_")
+            || bid.starts_with("VL")
+            || bid.starts_with("UC")
+            || bid.starts_with("FEmusic_")
+        known_prefix && (has_item_browse || !has_col0_vid)
+    } else {
+        false
+    }
+
+    if is_collection_browse {
+        if browse_id is .Some(bid) {
+            let is_round: bool = bid.starts_with("UC")
+            return .Some(BrowseItem {
+                title: move title,
+                subtitle: move subtitle,
+                thumbnail_url: move thumb,
+                target: .Browse { browse_id: bid.clone() },
+                track: .None,
+                is_round: is_round,
+            })
+        }
+    }
+
+    if video_id is .Some(vid) {
+        let duration_secs: Option<u64> = parse_duration_secs(meta.duration_text)
+        let track: Track = Track {
+            video_id: vid.clone(),
+            title: title.clone(),
+            artist: move artist,
+            album: move meta.album,
+            album_browse_id: move meta.album_browse_id,
+            artist_browse_id: move meta.artist_browse_id,
+            duration_text: move meta.duration_text,
+            duration_secs: duration_secs,
+            thumbnail_url: thumb.clone(),
+            playlist_id: playlist_id.clone(),
+            like_status: extract_like_status(renderer),
+        }
+        return .Some(BrowseItem {
+            title: move title,
+            subtitle: move subtitle,
+            thumbnail_url: move thumb,
+            target: .Watch {
+                video_id: move vid,
+                playlist_id: move playlist_id,
+            },
+            track: .Some(move track),
+            is_round: false,
+        })
+    }
+
+    if browse_id is .Some(bid) {
+        let is_round: bool = bid.starts_with("UC")
+        return .Some(BrowseItem {
+            title: move title,
+            subtitle: move subtitle,
+            thumbnail_url: move thumb,
+            target: .Browse { browse_id: move bid },
+            track: .None,
+            is_round: is_round,
+        })
+    }
+
+    .None
+}
+
+priv fn parse_two_row_item(renderer: std.json.DocNode) -> Option<BrowseItem> {
+    let title: str = if renderer.get("title") is .Some(tn) { runs_text(tn) } else { "" }
+    if title.is_empty() {
+        return .None
+    }
+    let subtitle: str = if renderer.get("subtitle") is .Some(sn) { runs_text(sn) } else { "" }
+    let thumb: str = if renderer.get("thumbnailRenderer") is .Some(th) { best_thumbnail(th) } else { "" }
+
+    if jptr_str(renderer, "/navigationEndpoint/watchEndpoint/videoId") is .Some(vid) {
+        let pid: Option<str> = jptr_str(renderer, "/navigationEndpoint/watchEndpoint/playlistId")
+        let artist: str = first_bullet_part(subtitle, "YouTube Music")
+        let track: Track = Track {
+            video_id: vid.clone(),
+            title: title.clone(),
+            artist: move artist,
+            album: .None,
+            album_browse_id: .None,
+            artist_browse_id: .None,
+            duration_text: "",
+            duration_secs: .None,
+            thumbnail_url: thumb.clone(),
+            playlist_id: pid.clone(),
+            like_status: .Indifferent,
+        }
+        return .Some(BrowseItem {
+            title: move title,
+            subtitle: move subtitle,
+            thumbnail_url: move thumb,
+            target: .Watch {
+                video_id: move vid,
+                playlist_id: move pid,
+            },
+            track: .Some(move track),
+            is_round: false,
+        })
+    }
+
+    if jptr_str(renderer, "/navigationEndpoint/browseEndpoint/browseId") is .Some(bid) {
+        let aspect_circle: bool = if renderer.get("aspectRatio") is .Some(ar) && ar.as_str() is .Some(ars) {
+            ars.contains("CIRCLE")
+        } else {
+            false
+        }
+        let is_round: bool = bid.starts_with("UC") || aspect_circle
+        return .Some(BrowseItem {
+            title: move title,
+            subtitle: move subtitle,
+            thumbnail_url: move thumb,
+            target: .Browse { browse_id: move bid },
+            track: .None,
+            is_round: is_round,
+        })
+    }
+
+    if jptr_str(
+        renderer,
+        "/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchPlaylistEndpoint/playlistId",
+    ) is .Some(pid) {
+        let bid: str = if pid.starts_with("VL") { pid } else { "VL$pid" }
+        return .Some(BrowseItem {
+            title: move title,
+            subtitle: move subtitle,
+            thumbnail_url: move thumb,
+            target: .Browse { browse_id: move bid },
+            track: .None,
+            is_round: false,
+        })
+    }
+
+    .None
+}
+
+priv fn parse_card_shelf(renderer: std.json.DocNode) -> Option<Shelf> {
+    let header_title_raw: str = if jptr_runs(renderer, "/header/musicCardShelfHeaderBasicRenderer/title") is .Some(s) {
+        s
+    } else {
+        ""
+    }
+    let header_title: str = if header_title_raw.is_empty() { "Top Result" } else { header_title_raw }
+
+    let title: str = if renderer.get("title") is .Some(tn) { runs_text(tn) } else { "" }
+    if title.is_empty() {
+        return .None
+    }
+    let subtitle: str = if renderer.get("subtitle") is .Some(sn) { runs_text(sn) } else { "" }
+    let thumb: str = if renderer.get("thumbnail") is .Some(th) { best_thumbnail(th) } else { "" }
+
+    let items: Vec<BrowseItem> = Vec.new<BrowseItem>()
+
+    let title_vid: Option<str> = jptr_str(renderer, "/title/runs/0/navigationEndpoint/watchEndpoint/videoId")
+    let has_title_vid: bool = title_vid.is_some()
+    let tap_vid: Option<str> = jptr_str(renderer, "/onTap/watchEndpoint/videoId")
+    let vid_opt: Option<str> = if has_title_vid { move title_vid } else { move tap_vid }
+
+    let pid_opt: Option<str> = if has_title_vid {
+        jptr_str(renderer, "/title/runs/0/navigationEndpoint/watchEndpoint/playlistId")
+    } else {
+        jptr_str(renderer, "/onTap/watchEndpoint/playlistId")
+    }
+
+    let bid_opt: Option<str> = if jptr_str(renderer, "/title/runs/0/navigationEndpoint/browseEndpoint/browseId") is .Some(b) {
+        .Some(move b)
+    } else {
+        jptr_str(renderer, "/onTap/browseEndpoint/browseId")
+    }
+
+    if vid_opt is .Some(vid) {
+        let artist: str = second_or_first_bullet_part(subtitle, "YouTube Music")
+        let track: Track = Track {
+            video_id: vid.clone(),
+            title: title.clone(),
+            artist: move artist,
+            album: .None,
+            album_browse_id: .None,
+            artist_browse_id: .None,
+            duration_text: "",
+            duration_secs: .None,
+            thumbnail_url: thumb.clone(),
+            playlist_id: pid_opt.clone(),
+            like_status: .Indifferent,
+        }
+        items.push(BrowseItem {
+            title: move title,
+            subtitle: move subtitle,
+            thumbnail_url: move thumb,
+            target: .Watch {
+                video_id: move vid,
+                playlist_id: move pid_opt,
+            },
+            track: .Some(move track),
+            is_round: false,
+        })
+    } else if bid_opt is .Some(bid) {
+        let is_round: bool = bid.starts_with("UC")
+        items.push(BrowseItem {
+            title: move title,
+            subtitle: move subtitle,
+            thumbnail_url: move thumb,
+            target: .Browse { browse_id: move bid },
+            track: .None,
+            is_round: is_round,
+        })
+    }
+
+    if renderer.get("contents") is .Some(extra) && extra.is_array() {
+        let it: std.json.DocElems = extra.elems()
+        while it.next(extra) is .Some(entry) {
+            if entry.get("musicResponsiveListItemRenderer") is .Some(r) {
+                if parse_responsive_list_item(r, .None, .None) is .Some(parsed) {
+                    items.push(move parsed)
+                }
+            }
+        }
+    }
+
+    if items.is_empty() {
+        return .None
+    }
+
+    .Some(Shelf {
+        title: move header_title,
+        subtitle: .None,
+        layout: .TrackList,
+        items: move items,
+    })
+}
+
+priv fn flush_loose_items(mut shelves: Vec<Shelf>, mut loose_items: Vec<BrowseItem>) {
+    if loose_items.is_empty() {
+        return
+    }
+    let batch: Vec<BrowseItem> = std.mem.replace<Vec<BrowseItem>>(mut loose_items, Vec.new<BrowseItem>())
+    shelves.push(Shelf {
+        title: "Results",
+        subtitle: .None,
+        layout: .TrackList,
+        items: move batch,
+    })
+}
+
+priv fn parse_section_list_into(
+    sections: std.json.DocNode,
+    fallback_album: Option<str>,
+    fallback_thumb: Option<str>,
+    mut shelves: Vec<Shelf>,
+    mut loose_items: Vec<BrowseItem>,
+) {
+    if !sections.is_array() {
+        return
+    }
+
+    let sec_it: std.json.DocElems = sections.elems()
+    while sec_it.next(sections) is .Some(sec) {
+        if sec.get("musicCardShelfRenderer") is .Some(card) {
+            flush_loose_items(mut shelves, mut loose_items)
+            if parse_card_shelf(card) is .Some(shelf) {
+                shelves.push(move shelf)
+            }
+        } else if sec.get("musicCarouselShelfRenderer") is .Some(carousel) {
+            flush_loose_items(mut shelves, mut loose_items)
+            let title_raw: str = if jptr_runs(carousel, "/header/musicCarouselShelfBasicHeaderRenderer/title") is .Some(s) && !s.is_empty() {
+                s
+            } else if jptr_runs(carousel, "/header/title") is .Some(s) {
+                s
+            } else {
+                ""
+            }
+            let title: str = if title_raw.is_empty() { "Recommended" } else { title_raw }
+
+            let subtitle_raw: str = if jptr_runs(carousel, "/header/musicCarouselShelfBasicHeaderRenderer/strapline") is .Some(s) && !s.is_empty() {
+                s
+            } else if jptr_runs(carousel, "/header/strapline") is .Some(s) {
+                s
+            } else {
+                ""
+            }
+            let subtitle: Option<str> = if subtitle_raw.is_empty() { .None } else { .Some(move subtitle_raw) }
+
+            let items: Vec<BrowseItem> = Vec.new<BrowseItem>()
+            let has_two_row: bool = false
+            if carousel.get("contents") is .Some(contents) && contents.is_array() {
+                let it: std.json.DocElems = contents.elems()
+                while it.next(contents) is .Some(entry) {
+                    if entry.get("musicTwoRowItemRenderer") is .Some(r) {
+                        has_two_row = true
+                        if parse_two_row_item(r) is .Some(item) {
+                            items.push(move item)
+                        }
+                    } else if entry.get("musicResponsiveListItemRenderer") is .Some(r) {
+                        if parse_responsive_list_item(r, fallback_album, fallback_thumb) is .Some(item) {
+                            items.push(move item)
+                        }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                shelves.push(Shelf {
+                    title: move title,
+                    subtitle: move subtitle,
+                    layout: if has_two_row { .CardGrid } else { .TrackList },
+                    items: move items,
+                })
+            }
+        } else if sec.get("musicShelfRenderer") is .Some(shelf) {
+            flush_loose_items(mut shelves, mut loose_items)
+            let title_raw: str = if shelf.get("title") is .Some(tn) { runs_text(tn) } else { "" }
+            let title: str = if title_raw.is_empty() { "Tracks" } else { title_raw }
+            let items: Vec<BrowseItem> = Vec.new<BrowseItem>()
+            if shelf.get("contents") is .Some(contents) && contents.is_array() {
+                let it: std.json.DocElems = contents.elems()
+                while it.next(contents) is .Some(entry) {
+                    if entry.get("musicResponsiveListItemRenderer") is .Some(r) {
+                        if parse_responsive_list_item(r, fallback_album, fallback_thumb) is .Some(item) {
+                            items.push(move item)
+                        }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                shelves.push(Shelf {
+                    title: move title,
+                    subtitle: .None,
+                    layout: .TrackList,
+                    items: move items,
+                })
+            }
+        } else if sec.get("musicPlaylistShelfRenderer") is .Some(playlist_shelf) {
+            flush_loose_items(mut shelves, mut loose_items)
+            let items: Vec<BrowseItem> = Vec.new<BrowseItem>()
+            if playlist_shelf.get("contents") is .Some(contents) && contents.is_array() {
+                let it: std.json.DocElems = contents.elems()
+                while it.next(contents) is .Some(entry) {
+                    if entry.get("musicResponsiveListItemRenderer") is .Some(r) {
+                        if parse_responsive_list_item(r, fallback_album, fallback_thumb) is .Some(item) {
+                            items.push(move item)
+                        }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                shelves.push(Shelf {
+                    title: "Tracks",
+                    subtitle: .None,
+                    layout: .TrackList,
+                    items: move items,
+                })
+            }
+        } else if sec.get("gridRenderer") is .Some(grid) {
+            flush_loose_items(mut shelves, mut loose_items)
+            let title_raw: str = if jptr_runs(grid, "/header/gridHeaderRenderer/title") is .Some(s) { s } else { "" }
+            let title: str = if title_raw.is_empty() { "Library" } else { title_raw }
+            let items: Vec<BrowseItem> = Vec.new<BrowseItem>()
+            if grid.get("items") is .Some(contents) && contents.is_array() {
+                let it: std.json.DocElems = contents.elems()
+                while it.next(contents) is .Some(entry) {
+                    if entry.get("musicTwoRowItemRenderer") is .Some(r) {
+                        if parse_two_row_item(r) is .Some(item) {
+                            items.push(move item)
+                        }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                shelves.push(Shelf {
+                    title: move title,
+                    subtitle: .None,
+                    layout: .CardGrid,
+                    items: move items,
+                })
+            }
+        } else if sec.get("musicResponsiveListItemRenderer") is .Some(r) {
+            if parse_responsive_list_item(r, fallback_album, fallback_thumb) is .Some(item) {
+                loose_items.push(move item)
+            }
+        } else if sec.get("itemSectionRenderer") is .Some(item_sec) {
+            if item_sec.get("contents") is .Some(contents) && contents.is_array() {
+                parse_section_list_into(
+                    contents,
+                    fallback_album,
+                    fallback_thumb,
+                    mut shelves,
+                    mut loose_items,
+                )
+            }
+        }
+    }
+}
+
+priv fn parse_section_list_contents(
+    sections: std.json.DocNode,
+    fallback_album: Option<str>,
+    fallback_thumb: Option<str>,
+) -> Vec<Shelf> {
+    let shelves: Vec<Shelf> = Vec.new<Shelf>()
+    let loose_items: Vec<BrowseItem> = Vec.new<BrowseItem>()
+    parse_section_list_into(sections, fallback_album, fallback_thumb, mut shelves, mut loose_items)
+    flush_loose_items(mut shelves, mut loose_items)
+    shelves
+}
+
+priv struct HeaderInfo {
+    priv title: str,
+    priv subtitle: str,
+    priv description: Option<str>,
+    priv thumbnail_url: str,
+}
+
+priv fn parse_header_node(h: std.json.DocNode) -> HeaderInfo {
+    let title: str = if h.get("title") is .Some(tn) { runs_text(tn) } else { "" }
+    let subtitle_main: str = if h.get("subtitle") is .Some(sn) { runs_text(sn) } else { "" }
+    let second_sub: str = if h.get("secondSubtitle") is .Some(sn) { runs_text(sn) } else { "" }
+    let strapline: str = if h.get("straplineTextOne") is .Some(sn) { runs_text(sn) } else { "" }
+
+    let sub_parts: Vec<str> = Vec.new<str>()
+    if !strapline.is_empty() { sub_parts.push(move strapline) }
+    if !subtitle_main.is_empty() { sub_parts.push(move subtitle_main) }
+    if !second_sub.is_empty() { sub_parts.push(move second_sub) }
+    let subtitle: str = std.text.join(sub_parts, " \u{2022} ")
+
+    let desc_raw: str = if jptr_runs(h, "/description/musicDescriptionShelfRenderer/description") is .Some(s) && !s.is_empty() {
+        s
+    } else if h.get("description") is .Some(dn) {
+        runs_text(dn)
+    } else {
+        ""
+    }
+    let description: Option<str> = if desc_raw.is_empty() { .None } else { .Some(move desc_raw) }
+
+    let thumbnail_url: str = if h.get("thumbnail") is .Some(tn) {
+        best_thumbnail(tn)
+    } else if h.get("foregroundThumbnail") is .Some(tn) {
+        best_thumbnail(tn)
+    } else {
+        ""
+    }
+
+    HeaderInfo {
+        title: move title,
+        subtitle: move subtitle,
+        description: move description,
+        thumbnail_url: move thumbnail_url,
+    }
+}
+
+priv fn parse_up_next_video_node(v: std.json.DocNode) -> Option<Track> {
+    let .Some(vid_node) = v.get("videoId") else { return .None }
+    let .Some(vid) = vid_node.as_str() else { return .None }
+
+    let title: str = if v.get("title") is .Some(tn) { runs_text(tn) } else { "" }
+    let byline: str = if v.get("shortBylineText") is .Some(bn) {
+        runs_text(bn)
+    } else if v.get("longBylineText") is .Some(bn) {
+        runs_text(bn)
+    } else {
+        ""
+    }
+    let artist: str = first_bullet_part(byline, "YouTube Music")
+    let duration_text: str = if v.get("lengthText") is .Some(ln) { runs_text(ln) } else { "" }
+    let duration_secs: Option<u64> = parse_duration_secs(duration_text)
+    let thumbnail_url: str = if v.get("thumbnail") is .Some(th) { best_thumbnail(th) } else { "" }
+    let playlist_id: Option<str> = jptr_str(v, "/navigationEndpoint/watchEndpoint/playlistId")
+
+    .Some(Track {
+        video_id: move vid,
+        title: move title,
+        artist: move artist,
+        album: .None,
+        album_browse_id: .None,
+        artist_browse_id: .None,
+        duration_text: move duration_text,
+        duration_secs: duration_secs,
+        thumbnail_url: move thumbnail_url,
+        playlist_id: move playlist_id,
+        like_status: extract_like_status(v),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public InnerTube JSON parsers
+// ---------------------------------------------------------------------------
+
+/// Extracts `responseContext.visitorData` from any InnerTube response.
+/// Rejects values containing CR, LF, NUL, or other ASCII control characters.
+pub fn extract_visitor_data(json_text: str) -> Option<str> {
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let root: std.json.DocNode = doc.root()
+    if jptr_str(root, "/responseContext/visitorData") is .Some(vd) {
+        if !vd.is_empty() && !has_crlf_or_nul(vd) && !has_control_char(vd) {
+            return .Some(move vd)
+        }
+    }
+    .None
+}
+
+/// Parses Home, Explore, Library, and History browse responses into shelves.
+pub fn parse_browse_shelves(json_text: str) -> Vec<Shelf> {
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return Vec.new<Shelf>() }
+    let root: std.json.DocNode = doc.root()
+
+    if jptr_map<Vec<Shelf>>(
+        root,
+        "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
+        { s => parse_section_list_contents(s, .None, .None) },
+    ) is .Some(shelves) {
+        return shelves
+    }
+    if jptr_map<Vec<Shelf>>(
+        root,
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents",
+        { s => parse_section_list_contents(s, .None, .None) },
+    ) is .Some(shelves) {
+        return shelves
+    }
+    if jptr_map<Vec<Shelf>>(
+        root,
+        "/continuationContents/sectionListContinuation/contents",
+        { s => parse_section_list_contents(s, .None, .None) },
+    ) is .Some(shelves) {
+        return shelves
+    }
+    Vec.new<Shelf>()
+}
+
+/// Parses Search responses (both `All` and filtered tabs).
+pub fn parse_search_shelves(json_text: str) -> Vec<Shelf> {
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return Vec.new<Shelf>() }
+    let root: std.json.DocNode = doc.root()
+
+    let res: Option<Vec<Shelf>> = jptr_map<Vec<Shelf>>(root, "/contents/tabbedSearchResultsRenderer/tabs", { tabs =>
+        if !tabs.is_array() {
+            return Vec.new<Shelf>()
+        }
+        let it: std.json.DocElems = tabs.elems()
+        while it.next(tabs) is .Some(tab) {
+            if jptr_map<Vec<Shelf>>(
+                tab,
+                "/tabRenderer/content/sectionListRenderer/contents",
+                { secs => parse_section_list_contents(secs, .None, .None) },
+            ) is .Some(shelves) && !shelves.is_empty() {
+                return shelves
+            }
+        }
+        Vec.new<Shelf>()
+    })
+    if res is .Some(shelves) { shelves } else { Vec.new<Shelf>() }
+}
+
+/// Parses an Album, Playlist, Liked Songs, or Artist detail page.
+pub fn parse_collection_detail(json_text: str, browse_id: str) -> CollectionDetail {
+    let default_title: str = if browse_id == "VLLM" || browse_id == "LM" {
+        "Liked Music"
+    } else {
+        "Collection"
+    }
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else {
+        return CollectionDetail {
+            browse_id: browse_id.clone(),
+            title: move default_title,
+            subtitle: "",
+            description: .None,
+            thumbnail_url: "",
+            playlist_id: .None,
+            tracks: Vec.new<Track>(),
+            extra_shelves: Vec.new<Shelf>(),
+        }
+    }
+    let root: std.json.DocNode = doc.root()
+
+    let hdr_opt: Option<HeaderInfo> = if jptr_map<HeaderInfo>(
+        root,
+        "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer",
+        { h => parse_header_node(h) },
+    ) is .Some(hi) {
+        .Some(move hi)
+    } else if jptr_map<HeaderInfo>(
+        root,
+        "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicEditablePlaylistDetailHeaderRenderer/header/musicResponsiveHeaderRenderer",
+        { h => parse_header_node(h) },
+    ) is .Some(hi) {
+        .Some(move hi)
+    } else if jptr_map<HeaderInfo>(root, "/header/musicDetailHeaderRenderer", { h => parse_header_node(h) }) is .Some(hi) {
+        .Some(move hi)
+    } else if jptr_map<HeaderInfo>(root, "/header/musicImmersiveHeaderRenderer", { h => parse_header_node(h) }) is .Some(hi) {
+        .Some(move hi)
+    } else {
+        jptr_map<HeaderInfo>(root, "/header/musicVisualHeaderRenderer", { h => parse_header_node(h) })
+    }
+
+    let hdr: HeaderInfo = if hdr_opt is .Some(hi) {
+        move hi
+    } else {
+        HeaderInfo {
+            title: "",
+            subtitle: "",
+            description: .None,
+            thumbnail_url: "",
+        }
+    }
+
+    let title: str = if hdr.title.is_empty() { move default_title } else { move hdr.title }
+
+    let playlist_id: Option<str> = if browse_id.starts_with("VL") {
+        let stripped: view str = browse_id[2u64..browse_id.len()]
+        .Some(stripped.to_owned())
+    } else {
+        jptr_str(
+            root,
+            "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/playlistId",
+        )
+    }
+
+    let fb_album: Option<str> = if browse_id.starts_with("MPREb_") { .Some(title.clone()) } else { .None }
+    let fb_thumb: Option<str> = if !hdr.thumbnail_url.is_empty() { .Some(hdr.thumbnail_url.clone()) } else { .None }
+
+    let shelves: Vec<Shelf> = if jptr_map<Vec<Shelf>>(
+        root,
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents",
+        { s => parse_section_list_contents(s, fb_album, fb_thumb) },
+    ) is .Some(sh) {
+        move sh
+    } else if jptr_map<Vec<Shelf>>(
+        root,
+        "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
+        { s => parse_section_list_contents(s, fb_album, fb_thumb) },
+    ) is .Some(sh) {
+        move sh
+    } else {
+        Vec.new<Shelf>()
+    }
+
+    let tracks: Vec<Track> = Vec.new<Track>()
+    let extra_shelves: Vec<Shelf> = Vec.new<Shelf>()
+    for shelf in move shelves {
+        if shelf.layout == .TrackList && tracks.is_empty() {
+            for item in move shelf.items {
+                if item.track is .Some(t) {
+                    tracks.push(move t)
+                }
+            }
+        } else {
+            extra_shelves.push(move shelf)
+        }
+    }
+
+    CollectionDetail {
+        browse_id: browse_id.clone(),
+        title: move title,
+        subtitle: move hdr.subtitle,
+        description: move hdr.description,
+        thumbnail_url: move hdr.thumbnail_url,
+        playlist_id: move playlist_id,
+        tracks: move tracks,
+        extra_shelves: move extra_shelves,
+    }
+}
+
+/// Parses `youtubei/v1/next` response into Up Next queue tracks + Lyrics browseId.
+pub fn parse_up_next(json_text: str) -> UpNextData {
+    let tracks: Vec<Track> = Vec.new<Track>()
+    let lyrics_browse_id: Option<str> = .None
+    let current_like_status: Option<LikeStatus> = .None
+
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else {
+        return UpNextData {
+            tracks: move tracks,
+            lyrics_browse_id: .None,
+            current_like_status: .None,
+        }
+    }
+    let root: std.json.DocNode = doc.root()
+
+    let _ = jptr_map<()>(
+        root,
+        "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs",
+        { tabs =>
+            if !tabs.is_array() {
+                return ()
+            }
+            let tab_it: std.json.DocElems = tabs.elems()
+            while tab_it.next(tabs) is .Some(tab) {
+                let .Some(tr) = tab.get("tabRenderer") else { continue }
+                let tab_title: str = if tr.get("title") is .Some(tn) && tn.as_str() is .Some(ts) { ts } else { "" }
+                if eq_ignore_ascii_case(tab_title, "Lyrics") {
+                    if jptr_str(tr, "/endpoint/browseEndpoint/browseId") is .Some(bid) {
+                        lyrics_browse_id = .Some(move bid)
+                    }
+                }
+                let _ = jptr_map<()>(tr, "/content/musicQueueRenderer/content/playlistPanelRenderer/contents", { contents =>
+                    if !contents.is_array() {
+                        return ()
+                    }
+                    let it: std.json.DocElems = contents.elems()
+                    while it.next(contents) is .Some(entry) {
+                        let tr_opt: Option<Track> = if entry.get("playlistPanelVideoRenderer") is .Some(v) {
+                            parse_up_next_video_node(v)
+                        } else if jptr_map<Option<Track>>(
+                            entry,
+                            "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+                            { v => parse_up_next_video_node(v) },
+                        ) is .Some(inner) {
+                            move inner
+                        } else {
+                            .None
+                        }
+                        if tr_opt is .Some(t) {
+                            tracks.push(move t)
+                        }
+                    }
+                })
+            }
+        },
+    )
+
+    if jptr_str(root, "/playerOverlays/playerOverlayRenderer/actions/0/likeButtonRenderer/likeStatus") is .Some(ls) {
+        current_like_status = if ls == "LIKE" {
+            .Some(.Like)
+        } else if ls == "DISLIKE" {
+            .Some(.Dislike)
+        } else {
+            .Some(.Indifferent)
+        }
+    }
+
+    UpNextData {
+        tracks: move tracks,
+        lyrics_browse_id: move lyrics_browse_id,
+        current_like_status: current_like_status,
+    }
+}
+
+/// Parses lyrics browse response.
+pub fn parse_lyrics(json_text: str) -> Option<LyricsData> {
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let root: std.json.DocNode = doc.root()
+
+    let res: Option<Option<LyricsData>> = jptr_map<Option<LyricsData>>(root, "/contents/sectionListRenderer/contents", { sections =>
+        if !sections.is_array() {
+            return .None
+        }
+        let it: std.json.DocElems = sections.elems()
+        while it.next(sections) is .Some(sec) {
+            if sec.get("musicDescriptionShelfRenderer") is .Some(desc) {
+                let text: str = if desc.get("description") is .Some(dn) { runs_text(dn) } else { "" }
+                if !text.trim().is_empty() {
+                    let source_raw: str = if desc.get("footer") is .Some(fn_node) { runs_text(fn_node) } else { "" }
+                    let source: Option<str> = if source_raw.is_empty() { .None } else { .Some(move source_raw) }
+                    return .Some(LyricsData {
+                        text: move text,
+                        source: move source,
+                    })
+                }
+            }
+        }
+        .None
+    })
+    if res is .Some(inner) { inner } else { .None }
+}
+
+/// Parses `account/account_menu` response.
+pub fn parse_account_info(json_text: str) -> Option<AccountInfo> {
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let root: std.json.DocNode = doc.root()
+
+    let res: Option<Option<AccountInfo>> = jptr_map<Option<AccountInfo>>(
+        root,
+        "/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer",
+        { hdr =>
+            let name: str = if hdr.get("accountName") is .Some(an) { runs_text(an) } else { "" }
+            if name.is_empty() {
+                return .None
+            }
+            let handle_raw: str = if hdr.get("channelHandle") is .Some(hn) {
+                runs_text(hn)
+            } else if hdr.get("email") is .Some(en) {
+                runs_text(en)
+            } else {
+                ""
+            }
+            let handle: Option<str> = if handle_raw.is_empty() { .None } else { .Some(move handle_raw) }
+
+            let avatar_raw: str = if hdr.get("accountPhoto") is .Some(pn) { best_thumbnail(pn) } else { "" }
+            let avatar_url: Option<str> = if avatar_raw.is_empty() { .None } else { .Some(move avatar_raw) }
+
+            .Some(AccountInfo {
+                name: move name,
+                handle: move handle,
+                avatar_url: move avatar_url,
+            })
+        },
+    )
+    if res is .Some(inner) { inner } else { .None }
+}
+
+priv fn node_non_empty_str(n: std.json.DocNode, key: str) -> Option<str> {
+    if n.get(key) is .Some(child) && child.as_str() is .Some(s) && !s.is_empty() {
+        .Some(move s)
+    } else {
+        .None
+    }
+}
+
+priv fn node_u64_or_str(n: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(child) = n.get(key) else { return .None }
+    if child.as_str() is .Some(s) {
+        return try { .Some(std.num.parse_u64(s)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    child.as_u64()
+}
+
+priv fn node_f64_or_str(n: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(child) = n.get(key) else { return .None }
+    if child.as_str() is .Some(s) {
+        return try { .Some(std.num.parse_f64(s)?) } catch {
+            std.Malformed { .. } => .None,
+        }
+    }
+    child.as_f64()
+}
+
+priv struct FormatPick {
+    priv url: Option<str>,
+    priv signature_cipher: Option<str>,
+    priv mime_type: str,
+    priv codec_hint: str,
+    priv bitrate: u32,
+    priv content_length: Option<u64>,
+    priv duration_secs: Option<f64>,
+}
+
+priv fn pick_best_from_formats(formats: std.json.DocNode, aac_only: bool) -> Option<FormatPick> {
+    if !formats.is_array() {
+        return .None
+    }
+
+    let best_score: u64 = 0u64
+    let best_pick: Option<FormatPick> = .None
+
+    let it: std.json.DocElems = formats.elems()
+    while it.next(formats) is .Some(fmt) {
+        let url_opt: Option<str> = node_non_empty_str(fmt, "url")
+        let sig_opt: Option<str> = if node_non_empty_str(fmt, "signatureCipher") is .Some(sc) {
+            .Some(move sc)
+        } else {
+            node_non_empty_str(fmt, "cipher")
+        }
+        if url_opt.is_none() && sig_opt.is_none() {
+            continue
+        }
+
+        let mime: str = if fmt.get("mimeType") is .Some(mn) && mn.as_str() is .Some(ms) { ms } else { "" }
+        if !mime.starts_with("audio/") {
+            continue
+        }
+        let bitrate: u64 = if fmt.get("bitrate") is .Some(bn) && bn.as_u64() is .Some(bv) { bv } else { 0u64 }
+
+        let codec_bonus: u64 = 0u64
+        let hint: str = ""
+        if !aac_only && mime.contains("webm") && mime.contains("opus") {
+            codec_bonus = 500_000u64
+            hint = "webm"
+        } else if mime.contains("mp4") && mime.contains("mp4a") {
+            codec_bonus = 400_000u64
+            hint = "m4a"
+        } else {
+            continue
+        }
+
+        let score: u64 = codec_bonus + bitrate
+        if best_pick.is_none() || score > best_score {
+            best_score = score
+            let bitrate_eff: u64 = if fmt.get("bitrate") is .Some(bn) && bn.as_u64() is .Some(bv) { bv } else { 128_000u64 }
+            let duration_secs: Option<f64> = if node_f64_or_str(fmt, "approxDurationMs") is .Some(ms) {
+                .Some(ms / 1000.0)
+            } else {
+                .None
+            }
+            best_pick = .Some(FormatPick {
+                url: move url_opt,
+                signature_cipher: move sig_opt,
+                mime_type: move mime,
+                codec_hint: move hint,
+                bitrate: bitrate_eff.to_u32(),
+                content_length: node_u64_or_str(fmt, "contentLength"),
+                duration_secs: duration_secs,
+            })
+        }
+    }
+
+    best_pick
+}
+
+priv fn pick_audio_candidate_inner(json_text: str, aac_only: bool) -> Result<AudioCandidate, str> {
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .Err("Invalid player JSON") }
+    let root: std.json.DocNode = doc.root()
+
+    let status: str = if jptr_str(root, "/playabilityStatus/status") is .Some(ss) { ss } else { "UNKNOWN" }
+    if status != "OK" {
+        let reason: str = if jptr_str(root, "/playabilityStatus/reason") is .Some(rs) { rs } else { "Unplayable track" }
+        return .Err("Playability $status: $reason")
+    }
+
+    let picked_outer: Option<Option<FormatPick>> = jptr_map<Option<FormatPick>>(
+        root,
+        "/streamingData/adaptiveFormats",
+        { formats => pick_best_from_formats(formats, aac_only) },
+    )
+    let .Some(picked_inner) = picked_outer else {
+        return .Err("No adaptiveFormats returned")
+    }
+    let .Some(pick) = picked_inner else {
+        return .Err("No playable audio stream found")
+    }
+
+    let duration_secs: Option<f64> = if pick.duration_secs.is_some() {
+        pick.duration_secs
+    } else if root.get("videoDetails") is .Some(vd) {
+        node_f64_or_str(vd, "lengthSeconds")
+    } else {
+        .None
+    }
+
+    let title: str = if jptr_str(root, "/videoDetails/title") is .Some(ts) { ts } else { "" }
+    let artist: str = if jptr_str(root, "/videoDetails/author") is .Some(as_str) { as_str } else { "" }
+    let thumbnail_url: str = if jptr_thumb(root, "/videoDetails/thumbnail") is .Some(th) { th } else { "" }
+
+    .Ok(AudioCandidate {
+        url: move pick.url,
+        signature_cipher: move pick.signature_cipher,
+        mime_type: move pick.mime_type,
+        codec_hint: move pick.codec_hint,
+        bitrate: pick.bitrate,
+        content_length: pick.content_length,
+        duration_secs: duration_secs,
+        title: move title,
+        artist: move artist,
+        thumbnail_url: move thumbnail_url,
+    })
+}
+
+/// Picks the highest-quality audio candidate from an InnerTube `/player` JSON response.
+/// Prefers highest-bitrate Opus (`webm` + `opus`, bonus 500_000) over AAC (`mp4` + `mp4a`, bonus 400_000).
+pub fn pick_best_audio_candidate(json_text: str) -> Result<AudioCandidate, str> {
+    pick_audio_candidate_inner(json_text, false)
+}
+
+/// Picks the highest-quality AAC (`audio/mp4; codecs="mp4a.*"`) audio candidate from `/player` JSON.
+pub fn pick_best_aac_candidate(json_text: str) -> Result<AudioCandidate, str> {
+    pick_audio_candidate_inner(json_text, true)
+}
+
+/// Parses `[["k","v"], ...]` printed by `--auth-window`.
+pub fn parse_auth_cookie_pairs(json_text: str) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return pairs }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_array() {
+        return pairs
+    }
+    let it: std.json.DocElems = root.elems()
+    while it.next(root) is .Some(entry) {
+        if entry.is_array() && entry.len() >= 2u64 {
+            if entry.at(0u64) is .Some(kn) && entry.at(1u64) is .Some(vn) {
+                if kn.as_str() is .Some(k) && vn.as_str() is .Some(v) {
+                    pairs.push((move k, move v))
+                }
+            }
+        }
+    }
+    pairs
+}

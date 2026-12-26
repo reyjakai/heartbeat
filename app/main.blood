@@ -1,0 +1,238 @@
+namespace ytm_app
+
+// ============================================================================
+// Native Desktop Entry Point — Direct3D 12 + WASAPI + Tray + SMTC + Workers
+// ============================================================================
+
+pub const APP_WINDOW_TITLE: str = "Heartbeat — YouTube Music"
+pub const SINGLE_INSTANCE_MUTEX: str = "Local\\HeartbeatYtmSingleInstanceMutex"
+
+priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
+    ui.WindowHost,
+    ytm_native.YtmSys,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let is_smoke: bool = smoke_screenshot_path.is_some()
+    let has_mutex: bool = false
+    if !is_smoke {
+        if !ytm_native.os_single_instance_acquire(SINGLE_INSTANCE_MUTEX, APP_WINDOW_TITLE) {
+            // Another instance is already running and has been brought to the foreground.
+            return 0u8
+        }
+        has_mutex = true
+    }
+    defer {
+        if has_mutex {
+            ytm_native.os_single_instance_release()
+        }
+    }
+
+    // Clean up any leftover ephemeral WebView2 auth profile directories from prior runs.
+    ytm_client.cleanup_stale_auth_webview_dirs()
+
+    let cfg: ytm_core.AppConfig = ytm_client.load_config()
+    let session: Option<ytm_core.AuthSession> = ytm_client.load_session()
+    let initial_session: Option<ytm_core.AuthSession> = session.clone()
+    let seed: u64 = ytm_native.unix_secs()
+
+    let _ = ytm_native.audio_init()
+    ytm_native.audio_set_volume(cfg.volume)
+    ytm_native.audio_set_muted(cfg.muted)
+
+    let state: AppState = AppState.new(cfg, move session, seed)
+
+    let api_req_ch: std.sync.Channel<WorkReq> = std.sync.Channel.new<WorkReq>(0u64)
+    let art_req_ch: std.sync.Channel<ArtReq> = std.sync.Channel.new<ArtReq>(0u64)
+    let auth_req_ch: std.sync.Channel<AuthReq> = std.sync.Channel.new<AuthReq>(0u64)
+    let resp_ch: std.sync.Channel<WorkResp> = std.sync.Channel.new<WorkResp>(0u64)
+    defer {
+        std.sync.Channel.release(move api_req_ch)
+        std.sync.Channel.release(move art_req_ch)
+        std.sync.Channel.release(move auth_req_ch)
+        std.sync.Channel.release(move resp_ch)
+    }
+
+    let exit_code: u8 = 0u8
+
+    scope {
+        let api_task = fork { run_api_worker(api_req_ch, resp_ch, initial_session) }
+        let art_task = fork { run_art_worker(art_req_ch, resp_ch) }
+        let auth_task = fork { run_auth_worker(auth_req_ch, api_req_ch, resp_ch) }
+        defer {
+            let _ = api_req_ch.send(.Shutdown)
+            let _ = art_req_ch.send(.Shutdown)
+            let _ = auth_req_ch.send(.Shutdown)
+            std.sync.Channel.close(api_req_ch)
+            std.sync.Channel.close(art_req_ch)
+            std.sync.Channel.close(auth_req_ch)
+            std.sync.Channel.close(resp_ch)
+            let _ = std.tasks.Task.join(move api_task)
+            let _ = std.tasks.Task.join(move art_task)
+            let _ = std.tasks.Task.join(move auth_task)
+        }
+
+        defer {
+            ytm_client.save_config(state.config)
+            ytm_native.audio_stop()
+            ytm_native.audio_shutdown()
+            if !is_smoke {
+                ytm_native.os_shutdown()
+            }
+        }
+
+        state.bootstrap(api_req_ch)
+
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened: bool = false
+        let os_attached: bool = false
+        let clean: bool = true
+        let smoke_ready_draws: u64 = 0u64
+        defer {
+            if !clean {
+                r.abort_turn()
+            }
+        }
+
+        while !r.should_exit() && !state.quit_requested {
+            clean = false
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, APP_WINDOW_TITLE, 1280.0, 820.0)
+            let is_active: bool = state.is_playing
+                || state.is_buffering
+                || state.loading_page
+                || state.seeking
+                || state.dragging_volume
+                || state.auth_busy
+                || !state.art.pending.is_empty()
+                || !state.art.pending_uploads.is_empty()
+            let tick_ms: i64 = if is_smoke {
+                80
+            } else if !state.last_window_visible {
+                500
+            } else if is_active {
+                100
+            } else {
+                500
+            }
+            r.sh.every("app_tick", std.time.millis(tick_ms), Msg.Tick)
+            r.reconcile_windows()
+
+            if !opened {
+                if !r.is_open(ui.app.MAIN) {
+                    clean = true
+                    exit_code = 2u8
+                    break
+                }
+                opened = true
+                if !is_smoke && !os_attached {
+                    os_attached = ytm_native.os_attach_window(APP_WINDOW_TITLE)
+                    ytm_native.os_set_minimize_to_tray(state.config.minimize_to_tray)
+                }
+            }
+
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() {
+                            break
+                        }
+                        if r.check_quit_after_step() {
+                            clean = true
+                            state.quit_requested = true
+                            break
+                        }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            let _ = state.art.flush_uploads(mut lw.sh)
+                            let cur_focus: ui.Id = lw.session.scene.eph.focus
+                            state.search_focused = cur_focus == search_input_id()
+                            state.cookie_focused = cur_focus == cookie_input_id()
+                            state.viewport_w = lw.session.scene.slab.v.vw
+                            state.viewport_h = lw.session.scene.slab.v.vh
+                            draw_app(state, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+
+                        // Smoke screenshot verification: capture after Home + artworks render
+                        if smoke_screenshot_path is .Some(shot_path) {
+                            let home_ready: bool = !state.loading_page && !state.home_shelves.is_empty()
+                            let art_ready: bool = state.art.loaded_count() >= 4u64
+                            if (home_ready && art_ready) || state.tick_count >= 56u64 {
+                                smoke_ready_draws += 1u64
+                                if smoke_ready_draws >= 2u64 {
+                                    let cap_lease = r.take_slot(slot)
+                                    if move cap_lease is .Some(lw) {
+                                        defer r.restore_slot(slot, move lw)
+                                        let fbytes = lw.session.scene.slab.v.decl.bytes.view_of()
+                                        let _ = lw.sh.flush_offscreen(fbytes, ui.engine.FrameKind.Paint, false)
+                                        let ok: bool = lw.sh.screenshot(shot_path)
+                                        exit_code = if ok { 0u8 } else { 1u8 }
+                                    }
+                                    state.quit_requested = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        state.handle(move msg, mut sink, api_req_ch, art_req_ch, auth_req_ch, resp_ch)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => {
+                        pump = .Done
+                    }
+                }
+            }
+            clean = true
+        }
+    }
+
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, ytm_native.YtmSys } {
+        let args: Vec<str> = std.os.args()
+        let auth_window: bool = false
+        let smoke_shot: Option<str> = .None
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a: str = args[i]
+            if a == "--auth-window" {
+                auth_window = true
+            } else if a == "--smoke-screenshot" && i + 1u64 < args.len() {
+                smoke_shot = .Some(args[i + 1u64].clone())
+                i += 1u64
+            }
+            i += 1u64
+        }
+
+        // Handle ephemeral WebView2 Google Sign-In subprocess BEFORE single-instance mutex
+        if auth_window {
+            let .Some(profile_dir) = ytm_client.auth_webview_profile_dir() else {
+                return 1u8
+            }
+            let rc: i32 = ytm_native.auth_webview_run(profile_dir)
+            let _ = ytm_client.remove_dir_recursive(profile_dir)
+            return if rc == 0 { 0u8 } else { 1u8 }
+        }
+
+        run_desktop_session(smoke_shot)
+    }
+}

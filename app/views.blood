@@ -1,0 +1,1658 @@
+namespace ytm_app
+
+// ============================================================================
+// Native Direct3D 12 + DirectWrite UI Views (100% ytm-rs Visual Parity)
+// ============================================================================
+
+priv const FULL_CIRCLE_RAD: f32 = 6.2831855
+
+priv fn draw_artwork(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    key: str,
+    url: str,
+    size_pt: f32,
+    radius: f32,
+    is_circle: bool,
+    fallback_glyph: str,
+    fallback_font: ui.Font,
+) {
+    let corners: ui.CornerShape = if is_circle { .Circle } else { .Rounded }
+    let frame_st = v.style(ui.Style {
+        bg: .Some(c_bg_elevated()),
+        radius: if is_circle { 0.0 } else { radius },
+        corners: corners,
+        clip_children: true,
+    })
+    v.col(key, ui.Box {
+        w: .Fixed { pt: size_pt },
+        h: .Fixed { pt: size_pt },
+        align: .Center,
+        justify: .Center,
+        style: frame_st,
+    }) { mut v =>
+        if s.art.lookup(url) is .Some(img_id) {
+            v.image("img", ui.Size { w: size_pt, h: size_pt }, img_id)
+        } else {
+            let ph_st = v.style(ui.Style {
+                color: .Some(c_text_muted()),
+                font: fallback_font,
+                text_align: .Some(.Center),
+            })
+            v.text("ph", fallback_glyph, ph_st)
+        }
+    }
+}
+
+// ============================================================================
+// 1. Left Sidebar (224px)
+// ============================================================================
+
+priv fn draw_nav_item(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    key: str,
+    target: ytm_core.NavPage,
+    icon: str,
+    label: str,
+) {
+    let active: bool = s.page == target
+    let row_st = v.style(ui.Style {
+        bg: .Some(if active { c_bg_elevated() } else { c_bg_sidebar() }),
+        hover_bg: .Some(c_bg_hover()),
+        pressed_bg: .Some(c_bg_pressed()),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let icon_st = v.style(ui.Style {
+        color: .Some(if active { c_accent() } else { c_text_muted() }),
+        font: f_icon_md(),
+        text_align: .Some(.Center),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(if active { c_text_primary() } else { c_text_secondary() }),
+        font: if active { f_body_bold() } else { f_body() },
+    })
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 10.0,
+        align: .Center,
+        style: row_st,
+    }) { mut v =>
+        v.on_click(.SelectPage { page: target })
+        v.text_box("ico", icon, .Fixed { pt: 18.0 }, .Hug, icon_st)
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+priv fn draw_sidebar(mut v: ui.View<Msg>, s: AppState) {
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(c_bg_sidebar()),
+    })
+    let border_st = v.style(ui.Style {
+        bg: .Some(c_border_subtle()),
+    })
+
+    v.row("sidebar_wrap", ui.Box { w: .Fixed { pt: 225.0 }, h: .Fill }) { mut v =>
+        v.col("sidebar", ui.Box {
+            w: .Fixed { pt: 224.0 },
+            h: .Fill,
+            justify: .SpaceBetween,
+            style: sidebar_st,
+        }) { mut v =>
+            // Top section: Brand + Navigation
+            v.col("side_top", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                // Brand header
+                v.row("brand", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 10.0,
+                    align: .Center,
+                    pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 4.0 },
+                }) { mut v =>
+                    let badge_st = v.style(ui.Style {
+                        bg: .Some(c_accent()),
+                        corners: .Circle,
+                    })
+                    let badge_ico_st = v.style(ui.Style {
+                        color: .Some(c_text_primary()),
+                        font: f_small_bold(),
+                        text_align: .Some(.Center),
+                    })
+                    v.col("badge", ui.Box {
+                        w: .Fixed { pt: 28.0 },
+                        h: .Fixed { pt: 28.0 },
+                        align: .Center,
+                        justify: .Center,
+                        style: badge_st,
+                    }) { mut v =>
+                        v.text("tri", "▶", badge_ico_st)
+                    }
+                    let b_title = v.style(ui.Style {
+                        color: .Some(c_text_primary()),
+                        font: f_brand(),
+                    })
+                    let b_sub = v.style(ui.Style {
+                        color: .Some(c_text_muted()),
+                        font: f_micro(),
+                    })
+                    v.col("brand_txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("name", "Heartbeat", b_title)
+                        v.text("sub", "Blood • D3D12", b_sub)
+                    }
+                }
+
+                // 5 Navigation items
+                v.col("nav", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 4.0,
+                    pad: ui.Insets.xy(12.0, 0.0),
+                }) { mut v =>
+                    draw_nav_item(mut v, s, "nav_home", .Home, "⌂", "Home")
+                    draw_nav_item(mut v, s, "nav_explore", .Explore, "◎", "Explore")
+                    draw_nav_item(mut v, s, "nav_library", .Library, "▤", "Library")
+                    draw_nav_item(mut v, s, "nav_liked", .LikedSongs, "♥", "Liked Songs")
+                    draw_nav_item(mut v, s, "nav_search", .Search, "⌕", "Search")
+                }
+            }
+
+            // Bottom section: Tray toggle + Hotkeys hint + Account card
+            v.col("side_bottom", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0,
+                pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 12.0 },
+            }) { mut v =>
+                let tray_on: bool = s.config.minimize_to_tray
+                let tray_st = v.style(ui.Style {
+                    bg: .Some(c_bg_surface()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 8.0),
+                })
+                let tray_lbl = v.style(ui.Style {
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                })
+                let tray_val = v.style(ui.Style {
+                    color: .Some(if tray_on { c_success() } else { c_text_muted() }),
+                    font: f_small_bold(),
+                })
+                v.row("tray_toggle", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    align: .Center,
+                    justify: .SpaceBetween,
+                    style: tray_st,
+                }) { mut v =>
+                    v.on_click(.ToggleMinimizeToTray)
+                    v.text("lbl", "Close to Tray", tray_lbl)
+                    v.text("val", if tray_on { "ON" } else { "OFF" }, tray_val)
+                }
+
+                let hint_st = v.style(ui.Style {
+                    color: .Some(c_text_muted()),
+                    font: f_micro(),
+                })
+                v.row("hk_hint", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    pad: ui.Insets.xy(6.0, 0.0),
+                }) { mut v =>
+                    v.text("txt", "Ctrl+Alt+Space/Arrows: Global", hint_st)
+                }
+
+                // Account card
+                let card_st = v.style(ui.Style {
+                    bg: .Some(c_bg_surface()),
+                    border: .Some(c_border_subtle()),
+                    border_w: 1.0,
+                    radius: 8.0,
+                    pad: ui.Insets.all(12.0),
+                })
+                v.col("account_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                    if s.is_authenticated() {
+                        let acc_name: str = if s.account_info is .Some(a) { a.name.clone() } else { "Google Account" }
+                        let acc_handle: str = if s.account_info is .Some(a) {
+                            a.handle ?? "Connected"
+                        } else {
+                            "Connected"
+                        }
+                        let avatar_url: str = if s.account_info is .Some(a) {
+                            a.avatar_url ?? ""
+                        } else {
+                            ""
+                        }
+
+                        v.row("acc_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            if !avatar_url.is_empty() && s.art.lookup(avatar_url).is_some() {
+                                draw_artwork(mut v, s, "avatar", avatar_url, 32.0, 0.0, true, "G", f_small_bold())
+                            } else {
+                                let g_st = v.style(ui.Style {
+                                    bg: .Some(c_accent()),
+                                    corners: .Circle,
+                                })
+                                let g_txt = v.style(ui.Style {
+                                    color: .Some(c_text_primary()),
+                                    font: f_small_bold(),
+                                    text_align: .Some(.Center),
+                                })
+                                v.col("avatar_g", ui.Box {
+                                    w: .Fixed { pt: 32.0 },
+                                    h: .Fixed { pt: 32.0 },
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: g_st,
+                                }) { mut v =>
+                                    v.text("g", "G", g_txt)
+                                }
+                            }
+                            let nm_st = v.style(ui.Style {
+                                color: .Some(c_text_primary()),
+                                font: f_small_bold(),
+                            })
+                            let hd_st = v.style(ui.Style {
+                                color: .Some(c_text_muted()),
+                                font: f_micro(),
+                            })
+                            v.col("acc_info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                v.text("nm", ytm_core.trunc_utf8(acc_name, 19u64), nm_st)
+                                v.text("hd", ytm_core.trunc_utf8(acc_handle, 21u64), hd_st)
+                            }
+                        }
+
+                        let signout_st = v.style(ui.Style {
+                            bg: .Some(c_bg_elevated()),
+                            hover_bg: .Some(c_bg_hover()),
+                            radius: 6.0,
+                            pad: ui.Insets.xy(8.0, 6.0),
+                            color: .Some(c_text_secondary()),
+                            font: f_small(),
+                            text_align: .Some(.Center),
+                        })
+                        v.button_box("btn_signout", "Sign out", .Fill, .Hug, signout_st, .SignOut)
+                    } else {
+                        let desc_st = v.style(ui.Style {
+                            color: .Some(c_text_secondary()),
+                            font: f_small(),
+                        })
+                        v.text("prompt", "Connect YouTube Music for your Library, Liked Songs & Mixes.", desc_st)
+
+                        let signin_st = v.style(ui.Style {
+                            bg: .Some(c_accent()),
+                            hover_bg: .Some(c_accent_hover()),
+                            radius: 6.0,
+                            pad: ui.Insets.xy(10.0, 8.0),
+                            color: .Some(c_text_primary()),
+                            font: f_small_bold(),
+                            text_align: .Some(.Center),
+                        })
+                        v.button_box("btn_signin", "Sign in with Google", .Fill, .Hug, signin_st, .OpenAuthModal)
+                    }
+                }
+            }
+        }
+        v.rect("side_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: border_st })
+    }
+}
+
+// ============================================================================
+// 2. Top Header Bar (58px)
+// ============================================================================
+
+priv fn draw_centered_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    box_st: ui.StyleId,
+    txt_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box {
+        w: w,
+        h: h,
+        align: .Center,
+        justify: .Center,
+        style: box_st,
+    }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn draw_header(mut v: ui.View<Msg>, s: AppState) {
+    let header_st = v.style(ui.Style {
+        bg: .Some(c_bg_base()),
+    })
+    let border_st = v.style(ui.Style {
+        bg: .Some(c_border_subtle()),
+    })
+
+    v.col("header_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, style: header_st }) { mut v =>
+        v.row("header", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 57.0 },
+            gap: 16.0,
+            align: .Center,
+            justify: .SpaceBetween,
+            pad: ui.Insets.xy(20.0, 0.0),
+        }) { mut v =>
+            // Left: Back + Search field + Search button
+            v.row("header_left", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                max_w: 540.0,
+                gap: 10.0,
+                align: .Center,
+            }) { mut v =>
+                if !s.nav_history.is_empty() {
+                    let back_box = v.style(ui.Style {
+                        bg: .Some(c_bg_surface()),
+                        hover_bg: .Some(c_bg_hover()),
+                        radius: 6.0,
+                    })
+                    let back_txt = v.style(ui.Style {
+                        color: .Some(c_text_primary()),
+                        font: f_body_bold(),
+                        text_align: .Some(.Center),
+                    })
+                    draw_centered_btn(mut v, "btn_back", "←", .Fixed { pt: 34.0 }, .Fixed { pt: 34.0 }, back_box, back_txt, .GoBack)
+                }
+
+                let field_st = v.style(ui.Style {
+                    bg: .Some(c_bg_surface()),
+                    border: .Some(if s.search_focused { c_accent() } else { c_border_subtle() }),
+                    border_w: 1.0,
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 7.0),
+                    color: .Some(c_text_primary()),
+                    caret_ink: .Some(c_accent()),
+                    font: f_body(),
+                })
+                v.field(
+                    "search_input",
+                    "Search songs, albums, artists...",
+                    s.search_input_text,
+                    ui.FieldSpec {
+                        w: .Fill,
+                        h: .Fixed { pt: 36.0 },
+                        style: field_st,
+                    },
+                    { move txt => Msg.SearchInput { text: move txt } },
+                )
+                v.on_key(.Enter, ui.Mods {}, .SubmitSearch)
+                v.on_key(.Escape, ui.Mods {}, .BlurInputs)
+
+                let go_box = v.style(ui.Style {
+                    bg: .Some(c_bg_elevated()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(14.0, 0.0),
+                })
+                let go_txt = v.style(ui.Style {
+                    color: .Some(c_text_primary()),
+                    font: f_small_bold(),
+                })
+                draw_centered_btn(mut v, "btn_search_go", "Search", .Hug, .Fixed { pt: 36.0 }, go_box, go_txt, .SubmitSearch)
+            }
+
+            // Right: Refresh, Queue & Lyrics, Hide to Tray
+            v.row("header_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let btn_box = v.style(ui.Style {
+                    bg: .Some(c_bg_surface()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 0.0),
+                })
+                let btn_txt = v.style(ui.Style {
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                })
+                let drawer_box = v.style(ui.Style {
+                    bg: .Some(if s.show_drawer { c_accent_soft() } else { c_bg_surface() }),
+                    hover_bg: .Some(c_bg_hover()),
+                    border: .Some(if s.show_drawer { c_accent() } else { c_border_subtle() }),
+                    border_w: 1.0,
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 0.0),
+                })
+                let drawer_txt = v.style(ui.Style {
+                    color: .Some(if s.show_drawer { c_text_primary() } else { c_text_secondary() }),
+                    font: f_small_bold(),
+                })
+                draw_centered_btn(mut v, "btn_refresh", "↻ Refresh", .Hug, .Fixed { pt: 32.0 }, btn_box, btn_txt, .RefreshPage)
+                draw_centered_btn(mut v, "btn_drawer", "Queue & Lyrics", .Hug, .Fixed { pt: 32.0 }, drawer_box, drawer_txt, .ToggleDrawer)
+                draw_centered_btn(mut v, "btn_tray", "Hide to Tray", .Hug, .Fixed { pt: 32.0 }, btn_box, btn_txt, .HideToTray)
+            }
+        }
+        v.rect("hdr_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: border_st })
+    }
+}
+
+// ============================================================================
+// 3. Main Content Area (Shelves, Collection Detail, Search, Sign-in Prompts)
+// ============================================================================
+
+priv fn compute_grid_cols(mut v: ui.View<Msg>, s: AppState) -> u64 {
+    let vw: f32 = v.width()
+    let drawer_w: f32 = if s.show_drawer { 311.0 } else { 0.0 }
+    let avail: f32 = vw - 225.0 - drawer_w - 48.0
+    if avail < 340.0 {
+        return 2u64
+    }
+    let raw: u64 = ((avail + 14.0) / 174.0).to_u64()
+    std.num.clamp<u64>(raw, 2u64, 8u64)
+}
+
+priv fn draw_shelves(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    shelves: Vec<ytm_core.Shelf>,
+    empty_msg: str,
+    is_collection_extra: bool,
+) {
+    if shelves.is_empty() {
+        if !empty_msg.is_empty() {
+            let empty_st = v.style(ui.Style {
+                color: .Some(c_text_muted()),
+                font: f_body(),
+            })
+            v.col("empty_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(32.0) }) { mut v =>
+                v.text("empty", empty_msg, empty_st)
+            }
+        }
+        return
+    }
+
+    let current_vid: str = if s.current_track() is .Some(t) { t.video_id.clone() } else { "" }
+    let grid_cols: u64 = compute_grid_cols(mut v, s)
+
+    v.col("shelves", ui.Box { w: .Fill, h: .Hug, gap: 28.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        for s_idx in 0u64..shelves.len() {
+            let shelf: ytm_core.Shelf = shelves[s_idx].clone()
+            v.col_at("shelf", s_idx, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                // Shelf header
+                v.col("sh_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    if shelf.subtitle is .Some(sub) && !sub.is_empty() {
+                        let sub_st = v.style(ui.Style {
+                            color: .Some(c_text_muted()),
+                            font: f_small(),
+                        })
+                        v.text("sub", sub, sub_st)
+                    }
+                    let title_st = v.style(ui.Style {
+                        color: .Some(c_text_primary()),
+                        font: f_section(),
+                    })
+                    v.text("title", shelf.title, title_st)
+                }
+
+                match shelf.layout {
+                    .CardGrid => {
+                        let item_count: u64 = shelf.items.len()
+                        let row_count: u64 = (item_count + grid_cols - 1u64) / grid_cols
+                        v.col("grid", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                            for r in 0u64..row_count {
+                                let row_start: u64 = r * grid_cols
+                                let row_end: u64 = std.num.min<u64>(row_start + grid_cols, item_count)
+                                v.row_at("crow", r, ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                                    for i_idx in row_start..row_end {
+                                        let item: ytm_core.BrowseItem = shelf.items[i_idx].clone()
+                                        let thumb: str = ytm_core.upscale_ytm_thumbnail(item.thumbnail_url, 256u32)
+                                        let click_msg: Msg = if is_collection_extra {
+                                            Msg.ClickCollectionExtraItem { shelf_idx: s_idx, item_idx: i_idx }
+                                        } else {
+                                            Msg.ClickShelfItem { shelf_idx: s_idx, item_idx: i_idx }
+                                        }
+                                        let card_st = v.style(ui.Style {
+                                            bg: .Some(c_bg_surface()),
+                                            hover_bg: .Some(c_bg_hover()),
+                                            pressed_bg: .Some(c_bg_pressed()),
+                                            radius: 8.0,
+                                            pad: ui.Insets.all(10.0),
+                                        })
+                                        let t_st = v.style(ui.Style {
+                                            color: .Some(c_text_primary()),
+                                            font: f_body_bold(),
+                                        })
+                                        let sub_st = v.style(ui.Style {
+                                            color: .Some(c_text_secondary()),
+                                            font: f_small(),
+                                        })
+                                        v.col_at("card", i_idx, ui.Box {
+                                            w: .Fixed { pt: 160.0 },
+                                            h: .Fixed { pt: 206.0 },
+                                            gap: 7.0,
+                                            style: card_st,
+                                        }) { mut v =>
+                                            v.on_click(move click_msg)
+                                            draw_artwork(mut v, s, "art", thumb, 140.0, 6.0, item.is_round, "♪", f_icon_lg())
+                                            v.text("ct", ytm_core.trunc_utf8(item.title, 17u64), t_st)
+                                            if !item.subtitle.is_empty() {
+                                                v.text("cs", ytm_core.trunc_utf8(item.subtitle, 20u64), sub_st)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .TrackList => {
+                        v.col("tlist", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            for i_idx in 0u64..shelf.items.len() {
+                                let item: ytm_core.BrowseItem = shelf.items[i_idx].clone()
+                                let is_active: bool = if item.track is .Some(t) {
+                                    !current_vid.is_empty() && t.video_id == current_vid
+                                } else {
+                                    false
+                                }
+                                let thumb: str = ytm_core.upscale_ytm_thumbnail(item.thumbnail_url, 120u32)
+                                let dur_txt: str = if item.track is .Some(t) { t.duration_text.clone() } else { "" }
+                                let click_msg: Msg = if is_collection_extra {
+                                    Msg.ClickCollectionExtraItem { shelf_idx: s_idx, item_idx: i_idx }
+                                } else {
+                                    Msg.ClickShelfItem { shelf_idx: s_idx, item_idx: i_idx }
+                                }
+                                let row_st = v.style(ui.Style {
+                                    bg: .Some(if is_active { c_accent_soft() } else { c_bg_base() }),
+                                    hover_bg: .Some(c_bg_hover()),
+                                    pressed_bg: .Some(c_bg_pressed()),
+                                    radius: 6.0,
+                                    pad: ui.Insets.xy(12.0, 8.0),
+                                })
+                                let t_st = v.style(ui.Style {
+                                    color: .Some(if is_active { c_accent() } else { c_text_primary() }),
+                                    font: f_body_bold(),
+                                })
+                                let sub_st = v.style(ui.Style {
+                                    color: .Some(c_text_secondary()),
+                                    font: f_small(),
+                                })
+                                let dur_st = v.style(ui.Style {
+                                    color: .Some(c_text_muted()),
+                                    font: f_mono(),
+                                })
+                                v.row_at("trow", i_idx, ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 12.0,
+                                    align: .Center,
+                                    justify: .SpaceBetween,
+                                    style: row_st,
+                                }) { mut v =>
+                                    v.on_click(move click_msg)
+                                    v.row("left", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                                        draw_artwork(mut v, s, "art", thumb, 44.0, 4.0, false, "♪", f_body())
+                                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                            v.text("t", ytm_core.trunc_utf8(item.title, 64u64), t_st)
+                                            if !item.subtitle.is_empty() {
+                                                v.text("sub", ytm_core.trunc_utf8(item.subtitle, 72u64), sub_st)
+                                            }
+                                        }
+                                    }
+                                    if !dur_txt.is_empty() {
+                                        v.text("dur", dur_txt, dur_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.CollectionDetail) {
+    let thumb_url: str = ytm_core.upscale_ytm_thumbnail(col.thumbnail_url, 256u32)
+    let current_vid: str = if s.current_track() is .Some(t) { t.video_id.clone() } else { "" }
+
+    let hero_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        pad: ui.Insets.all(24.0),
+    })
+    let border_st = v.style(ui.Style {
+        bg: .Some(c_border_subtle()),
+    })
+
+    v.col("col_detail", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        // Hero banner
+        v.row("hero", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 24.0,
+            align: .End,
+            style: hero_st,
+        }) { mut v =>
+            draw_artwork(mut v, s, "hero_art", thumb_url, 168.0, 8.0, false, "♫", f_icon_hero())
+            v.col("hero_meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let title_st = v.style(ui.Style {
+                    color: .Some(c_text_primary()),
+                    font: f_hero(),
+                })
+                v.text("ht", col.title, title_st)
+
+                if !col.subtitle.is_empty() {
+                    let sub_st = v.style(ui.Style {
+                        color: .Some(c_text_secondary()),
+                        font: f_body(),
+                    })
+                    v.text("hs", col.subtitle, sub_st)
+                }
+                if col.description is .Some(desc) && !desc.is_empty() {
+                    let desc_st = v.style(ui.Style {
+                        color: .Some(c_text_muted()),
+                        font: f_small(),
+                    })
+                    v.col("hd_wrap", ui.Box { w: .Fill, h: .Hug, max_w: 620.0 }) { mut v =>
+                        v.text("hd", ytm_core.trunc_utf8(desc, 220u64), desc_st)
+                    }
+                }
+                if !col.tracks.is_empty() {
+                    v.row("hero_btns", ui.Box {
+                        w: .Hug,
+                        h: .Hug,
+                        gap: 12.0,
+                        pad: ui.Insets { top: 6.0, left: 0.0, right: 0.0, bottom: 0.0 },
+                    }) { mut v =>
+                        let play_st = v.style(ui.Style {
+                            bg: .Some(c_accent()),
+                            hover_bg: .Some(c_accent_hover()),
+                            corners: .Capsule,
+                            pad: ui.Insets.xy(20.0, 8.0),
+                            color: .Some(c_text_primary()),
+                            font: f_body_bold(),
+                        })
+                        let shuf_st = v.style(ui.Style {
+                            bg: .Some(c_bg_elevated()),
+                            hover_bg: .Some(c_bg_hover()),
+                            corners: .Capsule,
+                            pad: ui.Insets.xy(16.0, 8.0),
+                            color: .Some(c_text_primary()),
+                            font: f_body_bold(),
+                        })
+                        v.button_styled("btn_play_all", "▶  Play All", play_st, .PlayAllCollection)
+                        v.button_styled("btn_shuffle_col", "⇄  Shuffle", shuf_st, .ShuffleCollection)
+                    }
+                }
+            }
+        }
+        v.rect("hero_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: border_st })
+
+        // Track rows
+        v.col("col_tracks", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(24.0) }) { mut v =>
+            for idx in 0u64..col.tracks.len() {
+                let track: ytm_core.Track = col.tracks[idx].clone()
+                let is_active: bool = !current_vid.is_empty() && track.video_id == current_vid
+                let thumb: str = ytm_core.upscale_ytm_thumbnail(track.thumbnail_url, 120u32)
+                let num_lbl: str = if is_active { "▶" } else { "${idx + 1u64}" }
+
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if is_active { c_accent_soft() } else { c_bg_base() }),
+                    hover_bg: .Some(c_bg_hover()),
+                    pressed_bg: .Some(c_bg_pressed()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 8.0),
+                })
+                let num_st = v.style(ui.Style {
+                    color: .Some(if is_active { c_accent() } else { c_text_muted() }),
+                    font: f_mono(),
+                    text_align: .Some(.Center),
+                })
+                let t_st = v.style(ui.Style {
+                    color: .Some(if is_active { c_accent() } else { c_text_primary() }),
+                    font: f_body_bold(),
+                })
+                let a_st = v.style(ui.Style {
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                })
+                let dur_st = v.style(ui.Style {
+                    color: .Some(c_text_muted()),
+                    font: f_mono(),
+                })
+
+                v.row_at("ctrack", idx, ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 12.0,
+                    align: .Center,
+                    justify: .SpaceBetween,
+                    style: row_st,
+                }) { mut v =>
+                    v.on_click(.ClickCollectionTrack { track_idx: idx })
+                    v.row("left", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                        v.text_box("num", num_lbl, .Fixed { pt: 26.0 }, .Hug, num_st)
+                        if !thumb.is_empty() {
+                            draw_artwork(mut v, s, "art", thumb, 40.0, 4.0, false, "♪", f_small())
+                        }
+                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("t", ytm_core.trunc_utf8(track.title, 62u64), t_st)
+                            v.text("a", ytm_core.trunc_utf8(track.artist, 64u64), a_st)
+                        }
+                    }
+                    if !track.duration_text.is_empty() {
+                        v.text("dur", track.duration_text, dur_st)
+                    }
+                }
+            }
+        }
+
+        if !col.extra_shelves.is_empty() {
+            draw_shelves(mut v, s, col.extra_shelves, "", true)
+        }
+    }
+}
+
+priv fn draw_signin_prompt(mut v: ui.View<Msg>, title: str) {
+    let title_st = v.style(ui.Style {
+        color: .Some(c_text_primary()),
+        font: f_title(),
+    })
+    let desc_st = v.style(ui.Style {
+        color: .Some(c_text_secondary()),
+        font: f_body(),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(c_accent()),
+        hover_bg: .Some(c_accent_hover()),
+        corners: .Capsule,
+        pad: ui.Insets.xy(20.0, 9.0),
+        color: .Some(c_text_primary()),
+        font: f_body_bold(),
+    })
+
+    v.col("signin_prompt", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 12.0,
+        pad: ui.Insets.all(40.0),
+    }) { mut v =>
+        v.text("t", "Sign in to view $title", title_st)
+        v.col("d_wrap", ui.Box { w: .Fill, h: .Hug, max_w: 480.0 }) { mut v =>
+            v.text(
+                "d",
+                "Sign in with your Google account once. The browser login window closes immediately after capturing your session — zero browser RAM while listening.",
+                desc_st,
+            )
+        }
+        v.row("btn_wrap", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 8.0, left: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.button_styled("btn_prompt_signin", "Sign in with Google", btn_st, .OpenAuthModal)
+        }
+    }
+}
+
+priv fn draw_search_filters(mut v: ui.View<Msg>, s: AppState) {
+    let filters: [ytm_core.SearchFilter; 6] = [
+        .All,
+        .Songs,
+        .Videos,
+        .Albums,
+        .Artists,
+        .Playlists,
+    ]
+    v.row("search_filters", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0,
+        pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 },
+    }) { mut v =>
+        for i in 0u64..6u64 {
+            let f: ytm_core.SearchFilter = filters[i]
+            let active: bool = s.search_filter == f
+            let pill_st = v.style(ui.Style {
+                bg: .Some(if active { c_text_primary() } else { c_bg_elevated() }),
+                hover_bg: .Some(if active { c_text_primary() } else { c_bg_hover() }),
+                corners: .Capsule,
+                pad: ui.Insets.xy(14.0, 6.0),
+                color: .Some(if active { c_bg_base() } else { c_text_secondary() }),
+                font: f_small_bold(),
+            })
+            v.button_styled("sf_$i", f.label(), pill_st, .SelectSearchFilter { filter: f })
+        }
+    }
+}
+
+priv fn draw_main_content(mut v: ui.View<Msg>, s: AppState) {
+    let base_st = v.style(ui.Style {
+        bg: .Some(c_bg_base()),
+    })
+    v.scroll("main_scroll", ui.Box { w: .Fill, h: .Fill, style: base_st }) { mut v =>
+        v.col("main_inner", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            // Dismissible status banner
+            if s.status_banner is .Some(banner) {
+                let ban_st = v.style(ui.Style {
+                    bg: .Some(c_bg_elevated()),
+                    border: .Some(c_border_strong()),
+                    border_w: 1.0,
+                    radius: 6.0,
+                    pad: ui.Insets.xy(14.0, 8.0),
+                })
+                let b_txt = v.style(ui.Style {
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                })
+                let x_st = v.style(ui.Style {
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 4.0,
+                    pad: ui.Insets.xy(6.0, 2.0),
+                    color: .Some(c_text_muted()),
+                    font: f_small_bold(),
+                })
+                v.col("ban_wrap", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    pad: ui.Insets { left: 24.0, top: 14.0, right: 24.0, bottom: 0.0 },
+                }) { mut v =>
+                    v.row("banner", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 12.0,
+                        align: .Center,
+                        justify: .SpaceBetween,
+                        style: ban_st,
+                    }) { mut v =>
+                        v.text("msg", banner, b_txt)
+                        v.button_styled("dismiss", "✕", x_st, .DismissBanner)
+                    }
+                }
+            }
+
+            if s.page == .Search {
+                draw_search_filters(mut v, s)
+            }
+
+            if s.loading_page {
+                let load_st = v.style(ui.Style {
+                    color: .Some(c_text_secondary()),
+                    font: f_body(),
+                })
+                v.col("loading_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(32.0) }) { mut v =>
+                    v.text("loading", "Loading from YouTube Music...", load_st)
+                }
+            } else {
+                match s.page {
+                    .Home => {
+                        draw_shelves(
+                            mut v,
+                            s,
+                            s.home_shelves,
+                            "No Home shelves loaded yet. Try searching or clicking Refresh.",
+                            false,
+                        )
+                    }
+                    .Explore => {
+                        draw_shelves(
+                            mut v,
+                            s,
+                            s.explore_shelves,
+                            "No Explore shelves available.",
+                            false,
+                        )
+                    }
+                    .Library => {
+                        if !s.is_authenticated() {
+                            draw_signin_prompt(mut v, "Your Library")
+                        } else {
+                            draw_shelves(
+                                mut v,
+                                s,
+                                s.library_shelves,
+                                "Your Library is empty.",
+                                false,
+                            )
+                        }
+                    }
+                    .LikedSongs => {
+                        if !s.is_authenticated() {
+                            draw_signin_prompt(mut v, "Liked Songs")
+                        } else if s.liked_detail is .Some(col) {
+                            draw_collection_detail(mut v, s, col)
+                        } else {
+                            let muted_st = v.style(ui.Style {
+                                color: .Some(c_text_muted()),
+                                font: f_body(),
+                            })
+                            v.col("no_liked", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(32.0) }) { mut v =>
+                                v.text("msg", "No liked songs found.", muted_st)
+                            }
+                        }
+                    }
+                    .Search => {
+                        if s.search_query.is_empty() {
+                            let muted_st = v.style(ui.Style {
+                                color: .Some(c_text_muted()),
+                                font: f_body(),
+                            })
+                            v.col("search_hint", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(32.0) }) { mut v =>
+                                v.text("msg", "Press / or type in the search bar above to search YouTube Music.", muted_st)
+                            }
+                        } else {
+                            draw_shelves(
+                                mut v,
+                                s,
+                                s.search_shelves,
+                                "No results found.",
+                                false,
+                            )
+                        }
+                    }
+                    .Collection => {
+                        if s.collection_detail is .Some(col) {
+                            draw_collection_detail(mut v, s, col)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. Right Drawer: Up Next Queue & Lyrics (310px)
+// ============================================================================
+
+priv fn draw_drawer(mut v: ui.View<Msg>, s: AppState) {
+    let border_st = v.style(ui.Style {
+        bg: .Some(c_border_subtle()),
+    })
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(c_bg_sidebar()),
+    })
+    let is_queue: bool = s.drawer_tab == .Queue
+
+    v.row("drawer_wrap", ui.Box { w: .Fixed { pt: 311.0 }, h: .Fill }) { mut v =>
+        v.rect("dr_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: border_st })
+        v.col("drawer", ui.Box { w: .Fixed { pt: 310.0 }, h: .Fill, style: drawer_st }) { mut v =>
+            // Tab bar
+            v.row("dr_tabs", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0,
+                pad: ui.Insets.all(12.0),
+            }) { mut v =>
+                let q_st = v.style(ui.Style {
+                    bg: .Some(if is_queue { c_bg_elevated() } else { c_bg_sidebar() }),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(8.0, 6.0),
+                    color: .Some(if is_queue { c_text_primary() } else { c_text_secondary() }),
+                    font: f_small_bold(),
+                    text_align: .Some(.Center),
+                })
+                let l_st = v.style(ui.Style {
+                    bg: .Some(if !is_queue { c_bg_elevated() } else { c_bg_sidebar() }),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(8.0, 6.0),
+                    color: .Some(if !is_queue { c_text_primary() } else { c_text_secondary() }),
+                    font: f_small_bold(),
+                    text_align: .Some(.Center),
+                })
+                v.button_box("tab_q", "Up Next (${s.queue.len()})", .Fill, .Hug, q_st, .SelectDrawerTab { tab: .Queue })
+                v.button_box("tab_l", "Lyrics", .Fill, .Hug, l_st, .SelectDrawerTab { tab: .Lyrics })
+            }
+            v.rect("dr_tab_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: border_st })
+
+            // Scrollable drawer body
+            v.scroll("drawer_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if is_queue {
+                    v.col("q_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                        if s.queue.is_empty() {
+                            let muted_st = v.style(ui.Style {
+                                color: .Some(c_text_muted()),
+                                font: f_small(),
+                            })
+                            v.col("q_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0) }) { mut v =>
+                                v.text("msg", "Queue is empty. Play any song to start listening.", muted_st)
+                            }
+                        } else {
+                            let cur: u64 = s.queue_index ?? 0u64
+                            let start: u64 = cur.saturating_sub(5u64)
+                            let end: u64 = std.num.min<u64>(start + 45u64, s.queue.len())
+                            for idx in start..end {
+                                let t: ytm_core.Track = s.queue[idx].clone()
+                                let active: bool = s.queue_index == .Some(idx)
+                                let thumb: str = ytm_core.upscale_ytm_thumbnail(t.thumbnail_url, 96u32)
+                                let row_st = v.style(ui.Style {
+                                    bg: .Some(if active { c_accent_soft() } else { c_bg_sidebar() }),
+                                    hover_bg: .Some(c_bg_hover()),
+                                    radius: 6.0,
+                                    pad: ui.Insets.xy(8.0, 6.0),
+                                })
+                                let t_st = v.style(ui.Style {
+                                    color: .Some(if active { c_accent() } else { c_text_primary() }),
+                                    font: f_small_bold(),
+                                })
+                                let a_st = v.style(ui.Style {
+                                    color: .Some(c_text_muted()),
+                                    font: f_micro(),
+                                })
+                                let d_st = v.style(ui.Style {
+                                    color: .Some(c_text_muted()),
+                                    font: f_mono(),
+                                })
+                                v.row_at("qi", idx, ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 10.0,
+                                    align: .Center,
+                                    justify: .SpaceBetween,
+                                    style: row_st,
+                                }) { mut v =>
+                                    v.on_click(.PlayQueueIndex { index: idx })
+                                    v.row("ql", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                        draw_artwork(mut v, s, "art", thumb, 36.0, 4.0, false, "♪", f_small())
+                                        v.col("qm", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                            v.text("t", ytm_core.trunc_utf8(t.title, 25u64), t_st)
+                                            v.text("a", ytm_core.trunc_utf8(t.artist, 28u64), a_st)
+                                        }
+                                    }
+                                    if !t.duration_text.is_empty() {
+                                        v.text("d", t.duration_text, d_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if s.lyrics_loading {
+                    let muted_st = v.style(ui.Style {
+                        color: .Some(c_text_muted()),
+                        font: f_small(),
+                    })
+                    v.col("lyr_load", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0) }) { mut v =>
+                        v.text("msg", "Fetching lyrics...", muted_st)
+                    }
+                } else if s.lyrics is .Some(lyr) {
+                    let lines: Vec<str> = lyr.text.lines()
+                    let line_st = v.style(ui.Style {
+                        color: .Some(c_text_primary()),
+                        font: f_body(),
+                    })
+                    let gap_st = v.style(ui.Style {
+                        color: .Some(c_text_muted()),
+                        font: f_small(),
+                    })
+                    v.col("lyr_col", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                        for i in 0u64..lines.len() {
+                            let ln: str = lines[i].trim()
+                            if ln.is_empty() {
+                                v.text("l_$i", " ", gap_st)
+                            } else {
+                                v.text("l_$i", lines[i], line_st)
+                            }
+                        }
+                        if lyr.source is .Some(src) && !src.is_empty() {
+                            v.col("src_wrap", ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                pad: ui.Insets { top: 14.0, left: 0.0, right: 0.0, bottom: 0.0 },
+                            }) { mut v =>
+                                v.text("src", src, gap_st)
+                            }
+                        }
+                    }
+                } else {
+                    let muted_st = v.style(ui.Style {
+                        color: .Some(c_text_muted()),
+                        font: f_small(),
+                    })
+                    v.col("lyr_none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0) }) { mut v =>
+                        v.text("msg", "No lyrics available for this track.", muted_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Bottom Player Bar (88px: Full-Width Seek Bar + Controls + Volume Slider)
+// ============================================================================
+
+priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
+    let border_st = v.style(ui.Style {
+        bg: .Some(c_border_subtle()),
+    })
+    let player_st = v.style(ui.Style {
+        bg: .Some(c_bg_player()),
+    })
+
+    let dur: f64 = s.current_duration_secs()
+    let display_pos: f64 = if s.seeking { s.seek_preview_secs } else { s.position_secs }
+    let progress: f32 = if dur > 0.1 {
+        std.num.clamp<f32>((display_pos / dur).to_f32(), 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let vw: f32 = std.num.max<f32>(v.width(), 320.0)
+    let is_seeking: bool = s.seeking
+    let has_dur: bool = dur > 0.1
+
+    v.col("player_bar", ui.Box { w: .Fill, h: .Fixed { pt: 88.0 }, style: player_st }) { mut v =>
+        v.rect("pl_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: border_st })
+
+        // Interactive full-width Seek Bar (12px tall)
+        v.canvas_static("seek_bar", ui.Size { w: vw, h: 12.0 }) { mut c =>
+            let cy: f32 = 6.0
+            let track_h: f32 = if is_seeking { 6.0 } else { 4.0 }
+            let bg_s = ui.canvas.StrokeStyle { width: track_h, ink: c_bg_elevated() }
+            c.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(vw, cy), bg_s)
+
+            let fill_x: f32 = progress * vw
+            if fill_x > 0.5 {
+                let fg_s = ui.canvas.StrokeStyle { width: track_h, ink: c_accent() }
+                c.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(fill_x, cy), fg_s)
+            }
+
+            if has_dur {
+                let tx: f32 = std.num.clamp<f32>(fill_x, 6.0, vw - 6.0)
+                let center = ui.canvas.Pt.new(tx, cy)
+                let core_s = ui.canvas.StrokeStyle { width: 4.5, ink: c_text_primary() }
+                c.arc(center, 2.25, 0.0, FULL_CIRCLE_RAD, core_s)
+                let ring_s = ui.canvas.StrokeStyle {
+                    width: 2.2,
+                    ink: if is_seeking { c_accent_hover() } else { c_accent() },
+                }
+                c.arc(center, 4.9, 0.0, FULL_CIRCLE_RAD, ring_s)
+            }
+        }
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(.SeekStart { ratio: ev.ratio_x() }),
+                .Move => .Some(.SeekMove { ratio: ev.ratio_x() }),
+                .End => .Some(.SeekEnd { ratio: ev.ratio_x() }),
+                .Cancel => .Some(.SeekCancel),
+            }
+        }
+
+        // Bottom controls row (75px)
+        v.row("player_row", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 75.0 },
+            align: .Center,
+            justify: .SpaceBetween,
+            pad: ui.Insets.xy(20.0, 0.0),
+        }) { mut v =>
+            // Left: Artwork + Track Meta + Codec + Like / Dislike (340px)
+            v.row("pl_left", ui.Box { w: .Fixed { pt: 340.0 }, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                if s.current_track() is .Some(t) {
+                    let thumb: str = t.card_thumbnail()
+                    let liked: bool = t.like_status == .Like
+                    let disliked: bool = t.like_status == .Dislike
+                    draw_artwork(mut v, s, "now_art", thumb, 52.0, 6.0, false, "♪", f_icon_md())
+
+                    let t_st = v.style(ui.Style { color: .Some(c_text_primary()), font: f_body_bold() })
+                    let a_st = v.style(ui.Style { color: .Some(c_text_secondary()), font: f_small() })
+                    let c_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_micro() })
+                    v.col("now_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("nt", ytm_core.trunc_utf8(t.title, 26u64), t_st)
+                        v.text("na", ytm_core.trunc_utf8(t.artist, 30u64), a_st)
+                        if !s.codec_label.is_empty() {
+                            v.text("nc", ytm_core.trunc_utf8(s.codec_label, 34u64), c_st)
+                        }
+                    }
+
+                    let round_hover = v.style(ui.Style {
+                        hover_bg: .Some(c_bg_hover()),
+                        corners: .Circle,
+                    })
+                    let like_txt = v.style(ui.Style {
+                        color: .Some(if liked { c_accent() } else { c_text_muted() }),
+                        font: f_small_bold(),
+                    })
+                    let dis_txt = v.style(ui.Style {
+                        color: .Some(if disliked { c_accent() } else { c_text_muted() }),
+                        font: f_small_bold(),
+                    })
+                    v.row("now_likes", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        draw_centered_btn(mut v, "btn_like", "♥", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, round_hover, like_txt, .ToggleLike)
+                        draw_centered_btn(mut v, "btn_dislike", "👎", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, round_hover, dis_txt, .ToggleDislike)
+                    }
+                } else {
+                    let idle_st = v.style(ui.Style {
+                        color: .Some(c_text_muted()),
+                        font: f_small(),
+                    })
+                    v.text("idle", "Nothing playing — pick a track", idle_st)
+                }
+            }
+
+            // Center: Transport + Timestamp + 3-Bar Live PCM Peak Meter
+            v.col("pl_center", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                let round_btn = v.style(ui.Style {
+                    hover_bg: .Some(c_bg_hover()),
+                    corners: .Circle,
+                })
+                let shuf_txt = v.style(ui.Style {
+                    color: .Some(if s.config.shuffle { c_accent() } else { c_text_muted() }),
+                    font: f_icon_md(),
+                })
+                let play_box = v.style(ui.Style {
+                    bg: .Some(c_text_primary()),
+                    hover_bg: .Some(c_accent()),
+                    pressed_bg: .Some(c_accent_hover()),
+                    corners: .Circle,
+                })
+                let rep_active: bool = s.config.repeat != .Off
+                let rep_txt = v.style(ui.Style {
+                    color: .Some(if rep_active { c_accent() } else { c_text_muted() }),
+                    font: f_icon_md(),
+                })
+                let rep_ico: str = match s.config.repeat {
+                    .Off => "↻",
+                    .All => "↻",
+                    .One => "↻¹",
+                }
+                let is_buf: bool = s.is_buffering
+                let is_pl: bool = s.is_playing
+
+                v.row("transport", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                    draw_centered_btn(mut v, "btn_shuf", "⇄", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, round_btn, shuf_txt, .ToggleShuffle)
+
+                    // Crisp GPU vector Previous icon (|<)
+                    v.row("btn_prev", ui.Box {
+                        w: .Fixed { pt: 34.0 },
+                        h: .Fixed { pt: 34.0 },
+                        align: .Center,
+                        justify: .Center,
+                        style: round_btn,
+                    }) { mut v =>
+                        v.on_click(.PrevTrack)
+                        v.canvas_static("prev_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                            let ink = c_text_primary()
+                            let bar = ui.canvas.StrokeStyle { width: 2.2, ink: ink, caps: ui.CAP_ROUND }
+                            c.line(ui.canvas.Pt.new(2.5, 2.5), ui.canvas.Pt.new(2.5, 11.5), bar)
+                            c.tri_solid(
+                                ui.canvas.Pt.new(12.0, 2.2),
+                                ui.canvas.Pt.new(12.0, 11.8),
+                                ui.canvas.Pt.new(4.2, 7.0),
+                                ink,
+                                0u32,
+                            )
+                        }
+                    }
+
+                    // Circular 42x42 Play/Pause button with crisp centered GPU vector glyph
+                    v.row("btn_play", ui.Box {
+                        w: .Fixed { pt: 42.0 },
+                        h: .Fixed { pt: 42.0 },
+                        align: .Center,
+                        justify: .Center,
+                        style: play_box,
+                    }) { mut v =>
+                        v.on_click(.TogglePlayPause)
+                        if is_buf {
+                            let buf_txt = v.style(ui.Style {
+                                color: .Some(c_bg_base()),
+                                font: f_icon_md(),
+                            })
+                            v.text("buf", "…", buf_txt)
+                        } else {
+                            v.canvas_static("play_ico", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                                let ink = c_bg_base()
+                                if is_pl {
+                                    let bar = ui.canvas.StrokeStyle { width: 3.0, ink: ink, caps: ui.CAP_ROUND }
+                                    c.line(ui.canvas.Pt.new(5.0, 2.5), ui.canvas.Pt.new(5.0, 13.5), bar)
+                                    c.line(ui.canvas.Pt.new(11.0, 2.5), ui.canvas.Pt.new(11.0, 13.5), bar)
+                                } else {
+                                    c.tri_solid(
+                                        ui.canvas.Pt.new(4.2, 2.0),
+                                        ui.canvas.Pt.new(14.0, 8.0),
+                                        ui.canvas.Pt.new(4.2, 14.0),
+                                        ink,
+                                        0u32,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Crisp GPU vector Next icon (>|)
+                    v.row("btn_next", ui.Box {
+                        w: .Fixed { pt: 34.0 },
+                        h: .Fixed { pt: 34.0 },
+                        align: .Center,
+                        justify: .Center,
+                        style: round_btn,
+                    }) { mut v =>
+                        v.on_click(.NextTrack)
+                        v.canvas_static("next_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                            let ink = c_text_primary()
+                            c.tri_solid(
+                                ui.canvas.Pt.new(2.0, 2.2),
+                                ui.canvas.Pt.new(9.8, 7.0),
+                                ui.canvas.Pt.new(2.0, 11.8),
+                                ink,
+                                0u32,
+                            )
+                            let bar = ui.canvas.StrokeStyle { width: 2.2, ink: ink, caps: ui.CAP_ROUND }
+                            c.line(ui.canvas.Pt.new(11.5, 2.5), ui.canvas.Pt.new(11.5, 11.5), bar)
+                        }
+                    }
+
+                    draw_centered_btn(mut v, "btn_rep", rep_ico, .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, round_btn, rep_txt, .CycleRepeat)
+                }
+
+                // Timestamp + 3-bar live PCM peak meter
+                let time_st = v.style(ui.Style {
+                    color: .Some(c_text_muted()),
+                    font: f_mono(),
+                })
+                let peak: f32 = std.num.clamp<f32>(s.peak_level, 0.0f32, 1.0f32)
+                let pos_str: str = ytm_core.format_duration(display_pos)
+                let dur_str: str = ytm_core.format_duration(dur)
+
+                v.row("time_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("clock", "$pos_str / $dur_str", time_st)
+                    v.canvas_static("pcm_meter", ui.Size { w: 14.0, h: 12.0 }) { mut c =>
+                        let bar_st = ui.canvas.StrokeStyle {
+                            width: 2.5,
+                            ink: c_accent(),
+                            caps: ui.CAP_ROUND,
+                        }
+                        let h0: f32 = std.num.min<f32>(3.0 + peak * 9.0, 11.0)
+                        let p1: f32 = std.num.min<f32>(peak * 1.25, 1.0)
+                        let h1: f32 = std.num.min<f32>(2.0 + p1 * 10.0, 11.0)
+                        let h2: f32 = std.num.min<f32>(3.0 + peak * 7.5, 11.0)
+                        c.line(ui.canvas.Pt.new(2.0, 11.0), ui.canvas.Pt.new(2.0, 11.0 - h0), bar_st)
+                        c.line(ui.canvas.Pt.new(7.0, 11.0), ui.canvas.Pt.new(7.0, 11.0 - h1), bar_st)
+                        c.line(ui.canvas.Pt.new(12.0, 11.0), ui.canvas.Pt.new(12.0, 11.0 - h2), bar_st)
+                    }
+                }
+            }
+
+            // Right: Mute/Vol% + 128px Interactive Volume Slider (260px)
+            let vol_eff: f32 = if s.config.muted { 0.0f32 } else { std.num.clamp<f32>(s.config.volume, 0.0f32, 1.0f32) }
+            let vol_pct: u32 = std.f32.round(s.config.volume * 100.0).to_u32()
+            let vol_lbl: str = if s.config.muted { "🔇" } else { "🔊  ${vol_pct}%" }
+            let dragging_v: bool = s.dragging_volume
+
+            v.row("pl_right", ui.Box {
+                w: .Fixed { pt: 260.0 },
+                h: .Hug,
+                gap: 12.0,
+                align: .Center,
+                justify: .End,
+            }) { mut v =>
+                let mute_st = v.style(ui.Style {
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(8.0, 5.0),
+                    color: .Some(if s.config.muted { c_accent() } else { c_text_secondary() }),
+                    font: f_mono(),
+                })
+                v.button_styled("btn_mute", vol_lbl, mute_st, .ToggleMute)
+
+                v.canvas_static("vol_slider", ui.Size { w: 128.0, h: 24.0 }) { mut c =>
+                    let cy: f32 = 12.0
+                    let x0: f32 = 6.0
+                    let x1: f32 = 122.0
+                    let track_s = ui.canvas.StrokeStyle {
+                        width: 5.0,
+                        ink: c_bg_elevated(),
+                        caps: ui.CAP_ROUND,
+                    }
+                    c.line(ui.canvas.Pt.new(x0, cy), ui.canvas.Pt.new(x1, cy), track_s)
+
+                    let vx: f32 = x0 + vol_eff * (x1 - x0)
+                    if vol_eff > 0.01f32 {
+                        let fill_s = ui.canvas.StrokeStyle {
+                            width: 5.0,
+                            ink: c_accent(),
+                            caps: ui.CAP_ROUND,
+                        }
+                        c.line(ui.canvas.Pt.new(x0, cy), ui.canvas.Pt.new(vx, cy), fill_s)
+                    }
+
+                    let knob = ui.canvas.Pt.new(vx, cy)
+                    let core_s = ui.canvas.StrokeStyle { width: 4.5, ink: c_text_primary() }
+                    c.arc(knob, 2.25, 0.0, FULL_CIRCLE_RAD, core_s)
+                    let ring_s = ui.canvas.StrokeStyle {
+                        width: 2.2,
+                        ink: if dragging_v { c_accent_hover() } else { c_accent() },
+                    }
+                    c.arc(knob, 4.9, 0.0, FULL_CIRCLE_RAD, ring_s)
+                }
+                v.on_drag { ev =>
+                    match ev.kind {
+                        .Start => .Some(.VolumeDrag { ratio: ev.ratio_x() }),
+                        .Move => .Some(.VolumeDrag { ratio: ev.ratio_x() }),
+                        .End => .Some(.VolumeCommit { ratio: ev.ratio_x() }),
+                        .Cancel => .Some(.VolumeCommit { ratio: ev.ratio_x() }),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Auth Modal Overlay
+// ============================================================================
+
+priv fn draw_auth_modal(mut v: ui.View<Msg>, s: AppState) {
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(c_overlay_scrim()),
+        overlay: true,
+        blocks_input: true,
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        border: .Some(c_border_strong()),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(24.0),
+    })
+
+    v.col("auth_scrim", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: scrim_st,
+    }) { mut v =>
+        // Modal-scoped keys so Escape and Ctrl+Q work even when cookie_input is unfocused
+        let no_mod = ui.Mods {}
+        let cmd_mod = ui.Mods { cmd: true }
+        v.key(.Escape, no_mod, .CloseAuthModal)
+        v.key(.Char { ch: 113u32 }, cmd_mod, .QuitApp)
+        v.key(.Char { ch: 81u32 }, cmd_mod, .QuitApp)
+
+        v.col("auth_card", ui.Box {
+            w: .Fixed { pt: 480.0 },
+            h: .Hug,
+            gap: 16.0,
+            style: card_st,
+        }) { mut v =>
+            // Header row
+            let h_st = v.style(ui.Style {
+                color: .Some(c_text_primary()),
+                font: f_modal_title(),
+            })
+            let x_st = v.style(ui.Style {
+                hover_bg: .Some(c_bg_hover()),
+                radius: 6.0,
+                pad: ui.Insets.xy(8.0, 4.0),
+                color: .Some(c_text_secondary()),
+                font: f_body_bold(),
+            })
+            v.row("auth_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("t", "Connect YouTube Music Account", h_st)
+                v.button_styled("close", "✕", x_st, .CloseAuthModal)
+            }
+
+            let desc_st = v.style(ui.Style {
+                color: .Some(c_text_secondary()),
+                font: f_small(),
+            })
+            v.text(
+                "desc",
+                "Opens a temporary Google sign-in window, encrypts your YouTube Music session with Windows DPAPI, and closes the browser engine completely.",
+                desc_st,
+            )
+
+            // Primary Google Sign-In button
+            let gbtn_st = v.style(ui.Style {
+                bg: .Some(c_accent()),
+                hover_bg: .Some(c_accent_hover()),
+                radius: 6.0,
+                pad: ui.Insets.xy(14.0, 10.0),
+                color: .Some(c_text_primary()),
+                font: f_body_bold(),
+                text_align: .Some(.Center),
+            })
+            let gbtn_lbl: str = if s.auth_busy {
+                "Waiting for Google sign-in window..."
+            } else {
+                "Sign in with Google (Recommended)"
+            }
+            v.button_box("btn_google", gbtn_lbl, .Fill, .Hug, gbtn_st, .StartGoogleSignIn)
+
+            // Divider
+            let line_st = v.style(ui.Style { bg: .Some(c_border_subtle()) })
+            let div_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_small() })
+            v.row("div", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.rect("l1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                v.text("or", "or paste Cookie header", div_st)
+                v.rect("l2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            }
+
+            // Cookie text input
+            let cf_st = v.style(ui.Style {
+                bg: .Some(c_bg_base()),
+                border: .Some(if s.cookie_focused { c_accent() } else { c_border_subtle() }),
+                border_w: 1.0,
+                radius: 6.0,
+                pad: ui.Insets.xy(12.0, 7.0),
+                color: .Some(c_text_primary()),
+                caret_ink: .Some(c_accent()),
+                font: f_small(),
+            })
+            v.field(
+                "cookie_input",
+                "Paste full Cookie header from music.youtube.com...",
+                s.cookie_input_text,
+                ui.FieldSpec {
+                    w: .Fill,
+                    h: .Fixed { pt: 36.0 },
+                    style: cf_st,
+                },
+                { move txt => Msg.CookieInput { text: move txt } },
+            )
+            v.on_key(.Enter, ui.Mods {}, .SubmitCookies)
+            v.on_key(.Escape, ui.Mods {}, .CloseAuthModal)
+
+            // Cookie submit + clipboard paste row
+            v.row("cookie_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let sub_st = v.style(ui.Style {
+                    bg: .Some(c_bg_elevated()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 8.0),
+                    color: .Some(c_text_primary()),
+                    font: f_small_bold(),
+                    text_align: .Some(.Center),
+                })
+                let clip_st = v.style(ui.Style {
+                    bg: .Some(c_bg_base()),
+                    hover_bg: .Some(c_bg_hover()),
+                    border: .Some(c_border_subtle()),
+                    border_w: 1.0,
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 8.0),
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                    text_align: .Some(.Center),
+                })
+                v.button_box("btn_submit_cookies", "Connect with Pasted Cookies", .Fill, .Hug, sub_st, .SubmitCookies)
+                v.button_box("btn_paste_clip", "Paste", .Hug, .Hug, clip_st, .PasteCookieClipboard)
+            }
+
+            if s.auth_error is .Some(err) {
+                let err_box_st = v.style(ui.Style {
+                    bg: .Some(c_accent_soft()),
+                    radius: 6.0,
+                    pad: ui.Insets.all(10.0),
+                })
+                let err_txt_st = v.style(ui.Style {
+                    color: .Some(c_accent()),
+                    font: f_small(),
+                })
+                v.col("auth_err", ui.Box { w: .Fill, h: .Hug, style: err_box_st }) { mut v =>
+                    v.text("msg", err, err_txt_st)
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Keyboard Shortcuts + Top-Level Root Entry Point
+// ============================================================================
+
+priv fn register_shortcuts(mut v: ui.View<Msg>, s: AppState) {
+    // Blood pkg/ui maps Windows Ctrl to Mods.cmd
+    let cmd_mod = ui.Mods { cmd: true }
+    let shift_mod = ui.Mods { shift: true }
+    let no_mod = ui.Mods {}
+
+    // Always active global in-app shortcuts
+    v.key(.Char { ch: 113u32 }, cmd_mod, .QuitApp)
+    v.key(.Char { ch: 81u32 }, cmd_mod, .QuitApp)
+    v.key(.Char { ch: 107u32 }, cmd_mod, .FocusSearch)
+    v.key(.Char { ch: 75u32 }, cmd_mod, .FocusSearch)
+
+    if s.show_auth_modal && !s.cookie_focused {
+        v.key(.Escape, no_mod, .CloseAuthModal)
+    }
+
+    // Single-key media shortcuts disabled while typing in Search or Cookie input
+    if !s.search_focused && !s.cookie_focused {
+        v.key(.Space, no_mod, .TogglePlayPause)
+        v.key(.Char { ch: 47u32 }, no_mod, .FocusSearch)
+        v.key(.Left, no_mod, .SeekRelative { delta: -5.0 })
+        v.key(.Right, no_mod, .SeekRelative { delta: 5.0 })
+        v.key(.Left, shift_mod, .PrevTrack)
+        v.key(.Right, shift_mod, .NextTrack)
+        v.key(.Up, no_mod, .VolumeDelta { delta: 0.05f32 })
+        v.key(.Down, no_mod, .VolumeDelta { delta: -0.05f32 })
+        v.key(.Char { ch: 109u32 }, no_mod, .ToggleMute)
+        v.key(.Char { ch: 77u32 }, no_mod, .ToggleMute)
+        v.key(.Char { ch: 113u32 }, no_mod, .ToggleDrawer)
+        v.key(.Char { ch: 81u32 }, no_mod, .ToggleDrawer)
+        v.key(.Char { ch: 108u32 }, no_mod, .ToggleLike)
+        v.key(.Char { ch: 76u32 }, no_mod, .ToggleLike)
+    }
+}
+
+/// Renders the entire Heartbeat native D3D12 application UI.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(c_bg_base()),
+    })
+    register_shortcuts(mut v, s)
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_sidebar(mut v, s)
+                v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_header(mut v, s)
+                    draw_main_content(mut v, s)
+                }
+                if s.show_drawer {
+                    draw_drawer(mut v, s)
+                }
+            }
+            draw_player_bar(mut v, s)
+        }
+        if s.show_auth_modal {
+            draw_auth_modal(mut v, s)
+        }
+    }
+}

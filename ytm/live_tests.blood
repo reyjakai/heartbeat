@@ -1,0 +1,113 @@
+namespace ytm_client
+
+priv fn find_first_track_video_id(shelves: Vec<ytm_core.Shelf>) -> Option<str> {
+    for shelf in shelves {
+        for item in shelf.items {
+            if item.track is .Some(t) {
+                return .Some(t.video_id.clone())
+            }
+        }
+    }
+    .None
+}
+
+test "test_live_ytm_api_and_opus_decode" {
+    provide { std.sys.Host, ytm_native.YtmSys } {
+        let client: YtmClient = YtmClient.new(.None)
+
+        let .Ok(home) = client.fetch_home() else {
+            assert false
+            return
+        }
+        assert !home.is_empty()
+
+        let .Ok(search_shelves) = client.search("daft punk instant crush", .Songs) else {
+            assert false
+            return
+        }
+        assert !search_shelves.is_empty()
+
+        let .Some(first_vid) = find_first_track_video_id(search_shelves) else {
+            assert false
+            return
+        }
+
+        let .Ok(stream) = client.resolve_audio_stream(first_vid) else {
+            assert false
+            return
+        }
+        assert !stream.url.is_empty()
+
+        let .Ok(up_next) = client.fetch_up_next(first_vid, .None) else {
+            assert false
+            return
+        }
+        assert !up_next.tracks.is_empty()
+
+        let clen: u64 = stream.content_length ?? 0u64
+        let decoded_samples: i32 = ytm_native.audio_probe_decode(
+            stream.url,
+            stream.user_agent,
+            stream.codec_hint,
+            clen,
+            0u64,
+        )
+        assert decoded_samples > 0
+    }
+}
+
+test "test_live_authed_past_48s_and_home" {
+    provide { std.sys.Host, ytm_native.YtmSys } {
+        let sess_opt: Option<ytm_core.AuthSession> = load_session()
+        if sess_opt.is_none() {
+            return
+        }
+
+        let client: YtmClient = YtmClient.new(sess_opt)
+        assert client.is_authenticated()
+
+        let .Ok(home) = client.fetch_home() else {
+            assert false
+            return
+        }
+        assert !home.is_empty()
+
+        let .Ok(stream) = client.resolve_audio_stream("gVixaG76Ldg") else {
+            assert false
+            return
+        }
+        assert !stream.url.is_empty()
+
+        let clen: u64 = stream.content_length ?? 0u64
+        let decoded_samples: i32 = ytm_native.audio_probe_decode(
+            stream.url,
+            stream.user_agent,
+            stream.codec_hint,
+            clen,
+            1_500_000u64,
+        )
+        assert decoded_samples > 0
+    }
+}
+
+test "test_live_aac_fmp4_decode" {
+    provide { std.sys.Host, ytm_native.YtmSys } {
+        let client: YtmClient = YtmClient.new(.None)
+        let .Ok(stream) = client.resolve_aac_audio_stream("JhulBGMA7G4") else {
+            assert false
+            return
+        }
+        assert stream.codec_hint == "m4a"
+        assert ytm_core.is_trusted_audio_stream_url(stream.url)
+
+        let clen: u64 = stream.content_length ?? 0u64
+        let decoded_samples: i32 = ytm_native.audio_probe_decode(
+            stream.url,
+            stream.user_agent,
+            "m4a",
+            clen,
+            0u64,
+        )
+        assert decoded_samples > 0
+    }
+}

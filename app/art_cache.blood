@@ -1,0 +1,232 @@
+namespace ytm_app
+
+// ============================================================================
+// Album Art Pure-Blood Decode + Resize + Bounded D3D12 Texture LRU Cache
+// ============================================================================
+
+/// Hard GPU texture budget (safely below D3D12 MAX_IMAGES = 256).
+pub const ART_CACHE_MAX_TEXTURES: u64 = 220u64
+
+/// Hard upper bound on remembered failed artwork URLs.
+pub const ART_CACHE_MAX_FAILED: u64 = 512u64
+
+/// Maximum decoded image pixels (2048x2048 = 4,194,304 pixels = 16 MiB RGBA8).
+pub const ART_DECODE_MAX_PIXELS: u64 = 4_194_304u64
+
+/// Decoded RGBA8 album art ready for upload to the D3D12 UI texture heap.
+pub struct DecodedArt {
+    pub url: str
+    pub rgba: Vec<u8>
+    pub w: u32
+    pub h: u32
+}
+
+/// One uploaded GPU texture slot tracked by LRU recency.
+@derive(Copy, Eq)
+pub struct ArtEntry {
+    pub image_id: ui.ImageId
+    pub w: u32
+    pub h: u32
+    pub last_used: u64
+}
+
+/// Decodes JPEG/PNG/WebP/GIF/BMP bytes via pure-Blood `pkg/image` and scales down
+/// proportionally so neither dimension exceeds `max_dim` (<= 256px keeps GPU RAM tiny).
+pub fn decode_artwork_rgba(url: str, bytes: [u8], max_dim: u32) -> Option<DecodedArt> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let decoded_opt: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps { max_pixels: ART_DECODE_MAX_PIXELS })?)
+    } catch {
+        image.Error.Malformed => .None,
+        image.Error.Unsupported => .None,
+        image.Error.PixelLimit { .. } => .None,
+    }
+    let .Some(img) = move decoded_opt else {
+        return .None
+    }
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.is_empty() {
+        return .None
+    }
+
+    let cap: u32 = if max_dim == 0u32 { 256u32 } else if max_dim > 360u32 { 360u32 } else { max_dim }
+    if img.w <= cap && img.h <= cap {
+        return .Some(DecodedArt {
+            url: url.clone(),
+            rgba: move img.pixels,
+            w: img.w,
+            h: img.h,
+        })
+    }
+
+    let (new_w, new_h): (u32, u32) = if img.w >= img.h {
+        let h_scaled: u64 = (img.h.to_u64() * cap.to_u64()) / img.w.to_u64()
+        let hh: u32 = if h_scaled == 0u64 { 1u32 } else { h_scaled.to_u32() }
+        (cap, hh)
+    } else {
+        let w_scaled: u64 = (img.w.to_u64() * cap.to_u64()) / img.h.to_u64()
+        let ww: u32 = if w_scaled == 0u64 { 1u32 } else { w_scaled.to_u32() }
+        (ww, cap)
+    }
+
+    let resized_opt: Option<image.Image> = try {
+        .Some(image.resize(img, new_w, new_h)?)
+    } catch {
+        image.Error.Malformed => .None,
+        image.Error.Unsupported => .None,
+        image.Error.PixelLimit { .. } => .None,
+    }
+    match move resized_opt {
+        .Some(res) => .Some(DecodedArt {
+            url: url.clone(),
+            rgba: move res.pixels,
+            w: res.w,
+            h: res.h,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn record_failed_url(mut cache: ArtCache, url: str) {
+    if cache.failed.len() >= ART_CACHE_MAX_FAILED {
+        cache.failed.clear()
+    }
+    let _ = cache.failed.insert(url.clone())
+}
+
+/// UI-thread GPU texture cache with strict LRU eviction at `max_textures` (180).
+pub struct ArtCache {
+    pub entries: Map<str, ArtEntry>
+    pub pending: Set<str>
+    pub failed: Set<str>
+    pub tick: u64
+    pub max_textures: u64
+    pub pending_uploads: Vec<DecodedArt>
+}
+
+pub fn ArtCache.new() -> ArtCache {
+    ArtCache {
+        entries: Map.new<str, ArtEntry>(),
+        pending: Set.new<str>(),
+        failed: Set.new<str>(),
+        tick: 1u64,
+        max_textures: ART_CACHE_MAX_TEXTURES,
+        pending_uploads: [],
+    }
+}
+
+/// Read-only lookup used inside `draw` (never mutates state).
+pub fn ArtCache.lookup(cache: ArtCache, url: str) -> Option<ui.ImageId> {
+    if url.is_empty() {
+        return .None
+    }
+    if cache.entries.get_view(url) is .Some(entry) {
+        if !entry.image_id.is_none() {
+            return .Some(entry.image_id)
+        }
+    }
+    .None
+}
+
+/// Returns the number of currently resident GPU textures.
+pub fn ArtCache.loaded_count(cache: ArtCache) -> u64 {
+    cache.entries.len()
+}
+
+/// Touches an existing texture's LRU timestamp, or marks `url` as pending and returns `true`
+/// when the caller should dispatch an `ArtReq.FetchArt` request to the artwork worker.
+pub fn ArtCache.request_or_touch(mut cache: ArtCache, url: str) -> bool {
+    if url.is_empty() {
+        return false
+    }
+    cache.tick += 1u64
+    let now: u64 = cache.tick
+    if cache.entries.get_view(url) is .Some(existing) {
+        let updated: ArtEntry = ArtEntry {
+            image_id: existing.image_id,
+            w: existing.w,
+            h: existing.h,
+            last_used: now,
+        }
+        cache.entries.insert(url.clone(), updated)
+        return false
+    }
+    if cache.pending.contains(url) || cache.failed.contains(url) {
+        return false
+    }
+    let _ = cache.pending.insert(url.clone())
+    true
+}
+
+/// Records a decoded artwork from the background artwork worker for upload on the UI thread.
+pub fn ArtCache.enqueue_decoded(mut cache: ArtCache, move art: DecodedArt) {
+    let _ = cache.pending.remove(art.url)
+    if art.w == 0u32 || art.h == 0u32 || art.rgba.is_empty() {
+        record_failed_url(mut cache, art.url)
+        return
+    }
+    cache.pending_uploads.push(move art)
+}
+
+/// Marks an artwork URL as failed so we do not retry endlessly.
+pub fn ArtCache.mark_failed(mut cache: ArtCache, url: str) {
+    let _ = cache.pending.remove(url)
+    record_failed_url(mut cache, url)
+}
+
+/// Evicts the least-recently-used texture via `sh.release_image` while `entries.len() >= max_textures`.
+priv fn evict_lru_if_full(mut cache: ArtCache, mut sh: ui.Window) needs { ui.WindowHost } {
+    while cache.entries.len() >= cache.max_textures {
+        let oldest_key: str = ""
+        let oldest_tick: u64 = std.u64.MAX
+        let found: bool = false
+        cache.entries.for_each { k, entry =>
+            if !found || entry.last_used < oldest_tick {
+                found = true
+                oldest_tick = entry.last_used
+                oldest_key = k.clone()
+            }
+        }
+        if !found {
+            break
+        }
+        if cache.entries.remove(oldest_key) is .Some(evicted) {
+            sh.release_image(evicted.image_id)
+        } else {
+            break
+        }
+    }
+}
+
+/// Uploads all queued `DecodedArt` frames to D3D12 and returns `true` if any texture was uploaded.
+pub fn ArtCache.flush_uploads(mut cache: ArtCache, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if cache.pending_uploads.is_empty() {
+        return false
+    }
+    let batch: Vec<DecodedArt> = std.mem.replace<Vec<DecodedArt>>(mut cache.pending_uploads, [])
+    let uploaded_any: bool = false
+    for art in move batch {
+        if cache.entries.get_view(art.url) is .Some(_) {
+            continue
+        }
+        evict_lru_if_full(mut cache, mut sh)
+        let img_id: ui.ImageId = sh.upload_image(art.rgba.view_of(), art.w.to_u64(), art.h.to_u64())
+        if !img_id.is_none() {
+            cache.tick += 1u64
+            cache.entries.insert(
+                art.url.clone(),
+                ArtEntry {
+                    image_id: img_id,
+                    w: art.w,
+                    h: art.h,
+                    last_used: cache.tick,
+                },
+            )
+            uploaded_any = true
+        } else {
+            record_failed_url(mut cache, art.url)
+        }
+    }
+    uploaded_any
+}
