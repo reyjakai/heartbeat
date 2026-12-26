@@ -12,7 +12,7 @@ pub enum WorkReq {
     LoadLibrary
     LoadLikedSongs
     LoadCollection { browse_id: str }
-    Search { query: str, filter: ytm_core.SearchFilter }
+    Search { search_seq: u64, query: str, filter: ytm_core.SearchFilter }
     ResolveAndPlay { play_seq: u64, track: ytm_core.Track }
     FetchUpNext { video_id: str, playlist_id: Option<str> }
     FetchLyrics { video_id: str, browse_id: str }
@@ -23,7 +23,7 @@ pub enum WorkReq {
 }
 
 pub enum ArtReq {
-    FetchArt { url: str, max_px: u32 }
+    FetchArt { url: str, max_px: u32, gen: u64 }
     Shutdown
 }
 
@@ -39,7 +39,7 @@ pub enum WorkResp {
     LibraryLoaded { result: Result<Vec<ytm_core.Shelf>, str> }
     LikedLoaded { result: Result<ytm_core.CollectionDetail, str> }
     CollectionLoaded { browse_id: str, result: Result<ytm_core.CollectionDetail, str> }
-    SearchLoaded { query: str, result: Result<Vec<ytm_core.Shelf>, str> }
+    SearchLoaded { search_seq: u64, query: str, result: Result<Vec<ytm_core.Shelf>, str> }
     StreamResolved { play_seq: u64, track: ytm_core.Track, stream: ytm_core.AudioStreamInfo }
     StreamError { play_seq: u64, error: str }
     UpNextLoaded { video_id: str, result: Result<ytm_core.UpNextData, str> }
@@ -50,7 +50,15 @@ pub enum WorkResp {
     AuthFailed { error: str }
     ArtDecoded { art: DecodedArt }
     ArtFailed { url: str }
-    StatusNote { text: str }
+    ArtSkipped { url: str, gen: u64 }
+}
+
+pub fn load_art_gen(art_gen: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(art_gen, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+pub fn store_art_gen(art_gen: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(art_gen, { a => a.store(val, std.sync.Ordering.Release) })
 }
 
 priv fn handle_google_signin() -> Result<ytm_core.AuthSession, str> needs { ytm_native.YtmSys, std.sys.Fs } {
@@ -116,9 +124,13 @@ pub fn run_api_worker(
                 let res = client.fetch_collection(browse_id)
                 let _ = resp_ch.send(.CollectionLoaded { browse_id: move browse_id, result: move res })
             }
-            .Search { query, filter } => {
+            .Search { search_seq, query, filter } => {
                 let res = client.search(query, filter)
-                let _ = resp_ch.send(.SearchLoaded { query: move query, result: move res })
+                let _ = resp_ch.send(.SearchLoaded {
+                    search_seq: search_seq,
+                    query: move query,
+                    result: move res,
+                })
             }
             .ResolveAndPlay { play_seq, track } => {
                 match client.resolve_audio_stream(track.video_id) {
@@ -204,9 +216,11 @@ pub fn run_auth_worker(
 
 /// Dedicated artwork worker loop: fetches disk-cached/HTTP album art and decodes/resizes
 /// via pure-Blood `pkg/image` in parallel without ever blocking InnerTube API or audio calls.
+/// Skips stale page-scoped requests immediately when `art_gen` has advanced.
 pub fn run_art_worker(
     art_req_ch: std.sync.Channel<ArtReq>,
     resp_ch: std.sync.Channel<WorkResp>,
+    art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { ytm_native.YtmSys, std.sys.Fs } {
     loop {
         let req_opt: Option<ArtReq> = try {
@@ -221,8 +235,16 @@ pub fn run_art_worker(
             .Shutdown => {
                 break
             }
-            .FetchArt { url, max_px } => {
+            .FetchArt { url, max_px, gen } => {
+                if gen != 0u64 && gen != load_art_gen(art_gen) {
+                    let _ = resp_ch.send(.ArtSkipped { url: move url, gen: gen })
+                    continue
+                }
                 if ytm_client.fetch_artwork_bytes(url) is .Some(bytes) {
+                    if gen != 0u64 && gen != load_art_gen(art_gen) {
+                        let _ = resp_ch.send(.ArtSkipped { url: move url, gen: gen })
+                        continue
+                    }
                     if decode_artwork_rgba(url, bytes.view_of(), max_px) is .Some(art) {
                         let _ = resp_ch.send(.ArtDecoded { art: move art })
                     } else {

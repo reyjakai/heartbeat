@@ -210,6 +210,7 @@ static DWORD WINAPI cipher_worker_proc(LPVOID param) {
                         "<browser_stub>",
                         JS_EVAL_TYPE_GLOBAL
                     );
+                    deadline_ms = 0;
                     if (JS_IsException(v_stub)) {
                         cipher_set_js_exception(new_ctx, "QuickJS browser stub error");
                         JS_FreeValue(new_ctx, v_stub);
@@ -228,6 +229,7 @@ static DWORD WINAPI cipher_worker_proc(LPVOID param) {
                             memcpy(js_buf, job->patched_js, job->js_len);
                             js_buf[job->js_len] = '\0';
 
+                            deadline_ms = GetTickCount64() + 5000ULL;
                             JSValue v_base = JS_Eval(
                                 new_ctx,
                                 js_buf,
@@ -235,6 +237,7 @@ static DWORD WINAPI cipher_worker_proc(LPVOID param) {
                                 "base.js",
                                 JS_EVAL_TYPE_GLOBAL
                             );
+                            deadline_ms = 0;
                             free(js_buf);
 
                             if (JS_IsException(v_base)) {
@@ -272,7 +275,6 @@ static DWORD WINAPI cipher_worker_proc(LPVOID param) {
                             }
                         }
                     }
-                    deadline_ms = 0;
                 }
             }
         } else if (job->kind == CIPHER_REQ_RESOLVE) {

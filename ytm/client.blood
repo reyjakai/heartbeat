@@ -58,9 +58,7 @@ pub fn YtmClient.set_session(mut c: YtmClient, session: Option<ytm_core.AuthSess
         .None
     }
     c.session = session.clone()
-    if vd.is_some() {
-        c.visitor_data = move vd
-    }
+    c.visitor_data = move vd
     c.stream_cache = Map.new<str, CachedStream>()
 }
 
@@ -258,22 +256,30 @@ priv fn append_library_section(
     browse_id: str,
     fallback_title: str,
     mut all: Vec<ytm_core.Shelf>,
+    mut first_err: Option<str>,
 ) needs { ytm_native.YtmSys } {
     let bid_q: str = ytm_core.json_quote(browse_id)
-    if c.post_innertube("browse", "\"browseId\":$bid_q") is .Ok(json) {
-        let shelves: Vec<ytm_core.Shelf> = ytm_core.parse_browse_shelves(json)
-        for s in move shelves {
-            let renamed: ytm_core.Shelf = if s.title == "Library" || s.title == "Tracks" {
-                ytm_core.Shelf {
-                    title: fallback_title.clone(),
-                    subtitle: move s.subtitle,
-                    layout: s.layout,
-                    items: move s.items,
+    match c.post_innertube("browse", "\"browseId\":$bid_q") {
+        .Ok(json) => {
+            let shelves: Vec<ytm_core.Shelf> = ytm_core.parse_browse_shelves(json)
+            for s in move shelves {
+                let renamed: ytm_core.Shelf = if s.title == "Library" || s.title == "Tracks" {
+                    ytm_core.Shelf {
+                        title: fallback_title.clone(),
+                        subtitle: move s.subtitle,
+                        layout: s.layout,
+                        items: move s.items,
+                    }
+                } else {
+                    move s
                 }
-            } else {
-                move s
+                all.push(move renamed)
             }
-            all.push(move renamed)
+        }
+        .Err(e) => {
+            if first_err.is_none() {
+                first_err = .Some(move e)
+            }
         }
     }
 }
@@ -281,9 +287,15 @@ priv fn append_library_section(
 /// 3. Fetches the user's Library (Playlists, Saved Albums, Listening History).
 pub fn YtmClient.fetch_library(mut c: YtmClient) -> Result<Vec<ytm_core.Shelf>, str> needs { ytm_native.YtmSys } {
     let all: Vec<ytm_core.Shelf> = Vec.new<ytm_core.Shelf>()
-    append_library_section(mut c, "FEmusic_liked_playlists", "Your Playlists", mut all)
-    append_library_section(mut c, "FEmusic_liked_albums", "Saved Albums", mut all)
-    append_library_section(mut c, "FEmusic_history", "Listening History", mut all)
+    let first_err: Option<str> = .None
+    append_library_section(mut c, "FEmusic_liked_playlists", "Your Playlists", mut all, mut first_err)
+    append_library_section(mut c, "FEmusic_liked_albums", "Saved Albums", mut all, mut first_err)
+    append_library_section(mut c, "FEmusic_history", "Listening History", mut all, mut first_err)
+    if all.is_empty() {
+        if move first_err is .Some(e) {
+            return .Err(move e)
+        }
+    }
     .Ok(move all)
 }
 

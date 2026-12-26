@@ -2757,6 +2757,17 @@ static void cmd_queue_push(AudioCmd *cmd) {
     LeaveCriticalSection(&g_audio.cmd_cs);
 }
 
+static void cmd_queue_push_front(AudioCmd *cmd) {
+    EnterCriticalSection(&g_audio.cmd_cs);
+    cmd->next = g_audio.cmd_head;
+    g_audio.cmd_head = cmd;
+    if (!g_audio.cmd_tail) {
+        g_audio.cmd_tail = cmd;
+    }
+    WakeConditionVariable(&g_audio.cmd_cv);
+    LeaveCriticalSection(&g_audio.cmd_cs);
+}
+
 static AudioCmd *cmd_queue_try_pop(void) {
     EnterCriticalSection(&g_audio.cmd_cs);
     AudioCmd *cmd = g_audio.cmd_head;
@@ -2869,6 +2880,10 @@ static void render_frames_f32(
         if (sr == 0) sr = 48000;
         uint64_t total_played = __atomic_add_fetch(&g_audio.played_frames_at_output, consumed_frames, __ATOMIC_RELAXED);
         uint64_t ms = (total_played * 1000ULL) / sr;
+        uint64_t dur_ms = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+        if (dur_ms > 0 && ms > dur_ms) {
+            ms = dur_ms;
+        }
         __atomic_store_n(&g_audio.position_ms, ms, __ATOMIC_RELAXED);
     }
 
@@ -3377,6 +3392,39 @@ static void flush_ring_and_wait(const TrackCancel *cancel_ref) {
 // DASH fMP4 AAC Track Decoder Loop (BUG 3)
 // ============================================================================
 
+static int fmp4_apply_seek(
+    Fmp4Demux *dm,
+    AacMftDecoder *dec,
+    ResamplerState *rs,
+    const TrackCancel *cancel_ref,
+    uint32_t out_sr,
+    double seek_secs,
+    int *started_output,
+    int after_eos
+) {
+    double target = audio_clamp_secs(seek_secs);
+    if (!fmp4_seek_secs(dm, target)) {
+        return 0;
+    }
+    IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
+    if (after_eos) {
+        IMFTransform_ProcessMessage(dec->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    }
+    resampler_reset(rs);
+    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
+    flush_ring_and_wait(cancel_ref);
+    *started_output = 0;
+    uint64_t target_frames = (uint64_t)(target * (double)out_sr);
+    uint64_t target_ms = (uint64_t)(target * 1000.0);
+    uint64_t dur_ms = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+    if (dur_ms > 0 && target_ms > dur_ms) {
+        target_ms = dur_ms;
+    }
+    __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.position_ms, target_ms, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
 static AudioCmd *decode_track_fmp4_aac(
     AudioCmd *load_cmd,
     ChunkedStream *cs,
@@ -3434,18 +3482,9 @@ static AudioCmd *decode_track_fmp4_aac(
         AudioCmd *cmd = cmd_queue_try_pop();
         if (cmd) {
             if (cmd->kind == AUDIO_CMD_SEEK) {
-                double target = audio_clamp_secs(cmd->seek_secs);
+                double target = cmd->seek_secs;
                 audio_cmd_free(cmd);
-                if (fmp4_seek_secs(dm, target)) {
-                    IMFTransform_ProcessMessage(dec.mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
-                    resampler_reset(&rs);
-                    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
-                    flush_ring_and_wait(cancel_ref);
-                    started_output = 0;
-                    uint64_t target_frames = (uint64_t)(target * (double)out_sr);
-                    __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
-                    __atomic_store_n(&g_audio.position_ms, (uint64_t)(target * 1000.0), __ATOMIC_SEQ_CST);
-                }
+                fmp4_apply_seek(dm, &dec, &rs, cancel_ref, out_sr, target, &started_output, 0);
                 continue;
             } else {
                 next_cmd = cmd;
@@ -3490,6 +3529,7 @@ static AudioCmd *decode_track_fmp4_aac(
         }
 
         // Drain all available decoded PCM output samples from the MFT
+        int sought_during_drain = 0;
         for (;;) {
             IMFSample *pOut = NULL;
             hr = aac_mft_pull_output(&dec, &pOut);
@@ -3532,17 +3572,9 @@ static AudioCmd *decode_track_fmp4_aac(
                         AudioCmd *c2 = cmd_queue_try_pop();
                         if (c2) {
                             if (c2->kind == AUDIO_CMD_SEEK) {
-                                double target = audio_clamp_secs(c2->seek_secs);
+                                double target = c2->seek_secs;
                                 audio_cmd_free(c2);
-                                if (fmp4_seek_secs(dm, target)) {
-                                    IMFTransform_ProcessMessage(dec.mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
-                                    resampler_reset(&rs);
-                                    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
-                                    flush_ring_and_wait(cancel_ref);
-                                    started_output = 0;
-                                    uint64_t target_frames = (uint64_t)(target * (double)out_sr);
-                                    __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
-                                    __atomic_store_n(&g_audio.position_ms, (uint64_t)(target * 1000.0), __ATOMIC_SEQ_CST);
+                                if (fmp4_apply_seek(dm, &dec, &rs, cancel_ref, out_sr, target, &started_output, is_eof)) {
                                     did_seek = 1;
                                 }
                                 break;
@@ -3569,6 +3601,7 @@ static AudioCmd *decode_track_fmp4_aac(
                         }
                     }
                     if (did_seek) {
+                        sought_during_drain = 1;
                         break;
                     }
                 } else {
@@ -3580,25 +3613,48 @@ static AudioCmd *decode_track_fmp4_aac(
             }
         }
 
+        if (sought_during_drain) {
+            continue;
+        }
+
         if (is_eof) {
             if (!started_output) {
                 __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_RELEASE);
             }
+            int did_seek = 0;
             while (ring_occupied(&g_audio.ring) > 256) {
                 AudioCmd *c2 = cmd_queue_try_pop();
                 if (c2) {
-                    next_cmd = c2;
-                    goto done_fmp4;
+                    if (c2->kind == AUDIO_CMD_SEEK) {
+                        double target = c2->seek_secs;
+                        audio_cmd_free(c2);
+                        if (fmp4_apply_seek(dm, &dec, &rs, cancel_ref, out_sr, target, &started_output, 1)) {
+                            did_seek = 1;
+                            break;
+                        }
+                        continue;
+                    } else {
+                        next_cmd = c2;
+                        goto done_fmp4;
+                    }
                 }
                 if (track_cancel_is_set(cancel_ref) ||
-                    __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0) {
+                    __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0 ||
+                    generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED)) {
                     goto done_fmp4;
                 }
                 Sleep(15);
             }
-            if (generation == __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
+            if (did_seek) {
+                continue;
+            }
+            AcquireSRWLockShared(&g_audio.cancel_lock);
+            if (!track_cancel_is_set(cancel_ref) &&
+                generation == __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
+                __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_audio.finished_generation, generation, __ATOMIC_SEQ_CST);
             }
+            ReleaseSRWLockShared(&g_audio.cancel_lock);
             break;
         }
     }
@@ -3661,6 +3717,41 @@ static HRESULT configure_reader_float_output(
 static int hint_is_m4a(const char *hint) {
     if (!hint) return 0;
     return _stricmp(hint, "m4a") == 0 || _stricmp(hint, "mp4") == 0 || _stricmp(hint, "aac") == 0;
+}
+
+static int mf_reader_apply_seek(
+    IMFSourceReader *pReader,
+    ResamplerState *rs,
+    const TrackCancel *cancel_ref,
+    uint32_t out_sr,
+    double seek_secs,
+    int *started_output,
+    int *need_anchor_ts
+) {
+    double target = audio_clamp_secs(seek_secs);
+    PROPVARIANT var_pos;
+    PropVariantInit(&var_pos);
+    var_pos.vt = VT_I8;
+    var_pos.hVal.QuadPart = (LONGLONG)(target * 10000000.0);
+    HRESULT hr = IMFSourceReader_SetCurrentPosition(pReader, &GUID_NULL, &var_pos);
+    PropVariantClear(&var_pos);
+    if (FAILED(hr)) {
+        return 0;
+    }
+    resampler_reset(rs);
+    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
+    flush_ring_and_wait(cancel_ref);
+    *started_output = 0;
+    *need_anchor_ts = 1;
+    uint64_t target_frames = (uint64_t)(target * (double)out_sr);
+    uint64_t target_ms = (uint64_t)(target * 1000.0);
+    uint64_t dur_ms = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+    if (dur_ms > 0 && target_ms > dur_ms) {
+        target_ms = dur_ms;
+    }
+    __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.position_ms, target_ms, __ATOMIC_SEQ_CST);
+    return 1;
 }
 
 static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
@@ -3808,6 +3899,7 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
 
     size_t prebuffer_samples = ((size_t)out_sr * 2u) / 25u;
     int started_output = 0;
+    int need_anchor_ts = 0;
 
     ResamplerState rs;
     memset(&rs, 0, sizeof(rs));
@@ -3818,23 +3910,9 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
         AudioCmd *cmd = cmd_queue_try_pop();
         if (cmd) {
             if (cmd->kind == AUDIO_CMD_SEEK) {
-                double target = audio_clamp_secs(cmd->seek_secs);
+                double target = cmd->seek_secs;
                 audio_cmd_free(cmd);
-
-                PROPVARIANT var_pos;
-                PropVariantInit(&var_pos);
-                var_pos.vt = VT_I8;
-                var_pos.hVal.QuadPart = (LONGLONG)(target * 10000000.0);
-                if (SUCCEEDED(IMFSourceReader_SetCurrentPosition(pReader, &GUID_NULL, &var_pos))) {
-                    resampler_reset(&rs);
-                    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
-                    flush_ring_and_wait(cancel_ref);
-                    started_output = 0;
-                    uint64_t target_frames = (uint64_t)(target * (double)out_sr);
-                    __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
-                    __atomic_store_n(&g_audio.position_ms, (uint64_t)(target * 1000.0), __ATOMIC_SEQ_CST);
-                }
-                PropVariantClear(&var_pos);
+                mf_reader_apply_seek(pReader, &rs, cancel_ref, out_sr, target, &started_output, &need_anchor_ts);
                 continue;
             } else {
                 next_cmd = cmd;
@@ -3889,21 +3967,40 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
             if (!started_output) {
                 __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_RELEASE);
             }
+            int did_seek = 0;
             while (ring_occupied(&g_audio.ring) > 256) {
                 AudioCmd *c2 = cmd_queue_try_pop();
                 if (c2) {
-                    next_cmd = c2;
-                    goto done_track;
+                    if (c2->kind == AUDIO_CMD_SEEK) {
+                        double target = c2->seek_secs;
+                        audio_cmd_free(c2);
+                        if (mf_reader_apply_seek(pReader, &rs, cancel_ref, out_sr, target, &started_output, &need_anchor_ts)) {
+                            did_seek = 1;
+                            break;
+                        }
+                        continue;
+                    } else {
+                        next_cmd = c2;
+                        goto done_track;
+                    }
                 }
                 if (track_cancel_is_set(cancel_ref) ||
-                    __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0) {
+                    __atomic_load_n(&g_audio.shutdown_flag, __ATOMIC_RELAXED) != 0 ||
+                    generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_RELAXED)) {
                     goto done_track;
                 }
                 Sleep(15);
             }
-            if (generation == __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
+            if (did_seek) {
+                continue;
+            }
+            AcquireSRWLockShared(&g_audio.cancel_lock);
+            if (!track_cancel_is_set(cancel_ref) &&
+                generation == __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
+                __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_audio.finished_generation, generation, __ATOMIC_SEQ_CST);
             }
+            ReleaseSRWLockShared(&g_audio.cancel_lock);
             break;
         }
 
@@ -3939,27 +4036,28 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
             continue;
         }
 
+        if (need_anchor_ts && timestamp >= 0) {
+            uint64_t ts_u = (uint64_t)timestamp;
+            uint64_t anchor_frames = (ts_u / 10000000ULL) * (uint64_t)out_sr
+                + ((ts_u % 10000000ULL) * (uint64_t)out_sr) / 10000000ULL;
+            uint64_t anchor_ms = ts_u / 10000ULL;
+            uint64_t dur_ms = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+            if (dur_ms > 0 && anchor_ms > dur_ms) {
+                anchor_ms = dur_ms;
+            }
+            __atomic_store_n(&g_audio.played_frames_at_output, anchor_frames, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&g_audio.position_ms, anchor_ms, __ATOMIC_SEQ_CST);
+            need_anchor_ts = 0;
+        }
+
         size_t written = 0;
         while (written < to_push_len) {
             AudioCmd *c2 = cmd_queue_try_pop();
             if (c2) {
                 if (c2->kind == AUDIO_CMD_SEEK) {
-                    double target = audio_clamp_secs(c2->seek_secs);
+                    double target = c2->seek_secs;
                     audio_cmd_free(c2);
-                    PROPVARIANT var_pos;
-                    PropVariantInit(&var_pos);
-                    var_pos.vt = VT_I8;
-                    var_pos.hVal.QuadPart = (LONGLONG)(target * 10000000.0);
-                    if (SUCCEEDED(IMFSourceReader_SetCurrentPosition(pReader, &GUID_NULL, &var_pos))) {
-                        resampler_reset(&rs);
-                        __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
-                        flush_ring_and_wait(cancel_ref);
-                        started_output = 0;
-                        uint64_t target_frames = (uint64_t)(target * (double)out_sr);
-                        __atomic_store_n(&g_audio.played_frames_at_output, target_frames, __ATOMIC_SEQ_CST);
-                        __atomic_store_n(&g_audio.position_ms, (uint64_t)(target * 1000.0), __ATOMIC_SEQ_CST);
-                    }
-                    PropVariantClear(&var_pos);
+                    mf_reader_apply_seek(pReader, &rs, cancel_ref, out_sr, target, &started_output, &need_anchor_ts);
                     break;
                 } else {
                     next_cmd = c2;
@@ -4022,29 +4120,48 @@ static DWORD WINAPI audio_decoder_thread_proc(LPVOID param) {
             }
             if (cmd->kind == AUDIO_CMD_LOAD) {
                 AudioCmd *active = cmd;
+                AudioCmd *pending_seek = NULL;
                 int cancelled = 0;
                 for (;;) {
                     AudioCmd *newer = cmd_queue_try_pop();
                     if (!newer) break;
                     if (newer->kind == AUDIO_CMD_SHUTDOWN) {
                         audio_cmd_free(active);
+                        audio_cmd_free(pending_seek);
                         audio_cmd_free(newer);
                         goto exit_thread;
                     } else if (newer->kind == AUDIO_CMD_LOAD) {
                         audio_cmd_free(active);
+                        audio_cmd_free(pending_seek);
+                        pending_seek = NULL;
                         active = newer;
                         cancelled = 0;
                     } else if (newer->kind == AUDIO_CMD_STOP) {
+                        audio_cmd_free(pending_seek);
+                        pending_seek = NULL;
                         audio_cmd_free(newer);
                         cancelled = 1;
+                    } else if (newer->kind == AUDIO_CMD_SEEK) {
+                        if (!cancelled) {
+                            audio_cmd_free(pending_seek);
+                            pending_seek = newer;
+                        } else {
+                            audio_cmd_free(newer);
+                        }
                     } else {
                         audio_cmd_free(newer);
                     }
                 }
 
                 if (cancelled || active->generation != __atomic_load_n(&g_audio.track_generation, __ATOMIC_SEQ_CST)) {
+                    audio_cmd_free(pending_seek);
                     audio_cmd_free(active);
                     continue;
+                }
+
+                if (pending_seek) {
+                    cmd_queue_push_front(pending_seek);
+                    pending_seek = NULL;
                 }
 
                 AcquireSRWLockShared(&g_audio.cancel_lock);
@@ -4267,11 +4384,11 @@ uint64_t ytm_audio_load(
     track_cancel_set(g_audio.current_cancel);
     track_cancel_release(g_audio.current_cancel);
     g_audio.current_cancel = track_cancel_new();
+    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.playing, 1, __ATOMIC_SEQ_CST);
     ReleaseSRWLockExclusive(&g_audio.cancel_lock);
 
     audio_set_error(NULL);
-    __atomic_store_n(&g_audio.buffering, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&g_audio.playing, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.played_frames_at_output, 0, __ATOMIC_SEQ_CST);
     uint64_t dur_ms = (duration_secs > 0.0) ? (uint64_t)(duration_secs * 1000.0) : 0;
@@ -4310,7 +4427,12 @@ void ytm_audio_stop(void) {
 
 void ytm_audio_seek(double secs) {
     secs = audio_clamp_secs(secs);
-    __atomic_store_n(&g_audio.position_ms, (uint64_t)(secs * 1000.0), __ATOMIC_SEQ_CST);
+    uint64_t pos_ms = (uint64_t)(secs * 1000.0);
+    uint64_t dur_ms = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+    if (dur_ms > 0 && pos_ms > dur_ms) {
+        pos_ms = dur_ms;
+    }
+    __atomic_store_n(&g_audio.position_ms, pos_ms, __ATOMIC_SEQ_CST);
     if (audio_is_initialized()) {
         AudioCmd *cmd = (AudioCmd *)calloc(1, sizeof(AudioCmd));
         if (cmd) {
@@ -4338,7 +4460,12 @@ int32_t ytm_audio_is_buffering(void) {
 }
 
 uint64_t ytm_audio_position_ms(void) {
-    return __atomic_load_n(&g_audio.position_ms, __ATOMIC_RELAXED);
+    uint64_t pos = __atomic_load_n(&g_audio.position_ms, __ATOMIC_RELAXED);
+    uint64_t dur = __atomic_load_n(&g_audio.duration_ms, __ATOMIC_RELAXED);
+    if (dur > 0 && pos > dur) {
+        pos = dur;
+    }
+    return pos;
 }
 
 uint64_t ytm_audio_duration_ms(void) {

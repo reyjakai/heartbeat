@@ -1043,11 +1043,66 @@ pub fn parse_collection_detail(json_text: str, browse_id: str) -> CollectionDeta
     }
 }
 
+priv fn parse_like_status_str(ls: str) -> Option<LikeStatus> {
+    if ls == "LIKE" {
+        .Some(.Like)
+    } else if ls == "DISLIKE" {
+        .Some(.Dislike)
+    } else if ls == "INDIFFERENT" {
+        .Some(.Indifferent)
+    } else {
+        .None
+    }
+}
+
+priv fn extract_entity_like_status(root: std.json.DocNode, target_vid: Option<str>) -> Option<LikeStatus> {
+    let found: Option<Option<LikeStatus>> = jptr_map<Option<LikeStatus>>(
+        root,
+        "/frameworkUpdates/entityBatchUpdate/mutations",
+        { mutations =>
+            if !mutations.is_array() {
+                return .None
+            }
+            let first_st: Option<LikeStatus> = .None
+            let matched_st: Option<LikeStatus> = .None
+            let it: std.json.DocElems = mutations.elems()
+            while it.next(mutations) is .Some(m) {
+                let .Some(payload) = m.get("payload") else { continue }
+                let .Some(lse) = payload.get("likeStatusEntity") else { continue }
+                let .Some(ls_node) = lse.get("likeStatus") else { continue }
+                let .Some(ls_str) = ls_node.as_str() else { continue }
+                let .Some(st) = parse_like_status_str(ls_str) else { continue }
+
+                if first_st.is_none() {
+                    first_st = .Some(st)
+                }
+                if target_vid is .Some(vid) && !vid.is_empty() {
+                    let matches: bool = false
+                    if lse.get("videoId") is .Some(vn) && vn.as_str() is .Some(vs) && vs == vid {
+                        matches = true
+                    } else if lse.get("key") is .Some(kn) && kn.as_str() is .Some(ks) && ks.contains(vid) {
+                        matches = true
+                    } else if m.get("entityKey") is .Some(ek) && ek.as_str() is .Some(eks) && eks.contains(vid) {
+                        matches = true
+                    }
+                    if matches {
+                        matched_st = .Some(st)
+                        break
+                    }
+                }
+            }
+            if matched_st.is_some() { matched_st } else { first_st }
+        },
+    )
+    if found is .Some(inner) { inner } else { .None }
+}
+
 /// Parses `youtubei/v1/next` response into Up Next queue tracks + Lyrics browseId.
 pub fn parse_up_next(json_text: str) -> UpNextData {
     let tracks: Vec<Track> = Vec.new<Track>()
     let lyrics_browse_id: Option<str> = .None
     let current_like_status: Option<LikeStatus> = .None
+    let selected_vid: Option<str> = .None
 
     let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = doc_opt else {
@@ -1058,6 +1113,10 @@ pub fn parse_up_next(json_text: str) -> UpNextData {
         }
     }
     let root: std.json.DocNode = doc.root()
+
+    if jptr_str(root, "/currentVideoEndpoint/watchEndpoint/videoId") is .Some(cvid) && !cvid.is_empty() {
+        selected_vid = .Some(move cvid)
+    }
 
     let _ = jptr_map<()>(
         root,
@@ -1081,18 +1140,30 @@ pub fn parse_up_next(json_text: str) -> UpNextData {
                     }
                     let it: std.json.DocElems = contents.elems()
                     while it.next(contents) is .Some(entry) {
+                        let is_selected: bool = false
                         let tr_opt: Option<Track> = if entry.get("playlistPanelVideoRenderer") is .Some(v) {
+                            if v.get("selected") is .Some(sn) && sn.as_bool() == .Some(true) {
+                                is_selected = true
+                            }
                             parse_up_next_video_node(v)
                         } else if jptr_map<Option<Track>>(
                             entry,
                             "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
-                            { v => parse_up_next_video_node(v) },
+                            { v =>
+                                if v.get("selected") is .Some(sn) && sn.as_bool() == .Some(true) {
+                                    is_selected = true
+                                }
+                                parse_up_next_video_node(v)
+                            },
                         ) is .Some(inner) {
                             move inner
                         } else {
                             .None
                         }
                         if tr_opt is .Some(t) {
+                            if is_selected && selected_vid.is_none() {
+                                selected_vid = .Some(t.video_id.clone())
+                            }
                             tracks.push(move t)
                         }
                     }
@@ -1101,14 +1172,15 @@ pub fn parse_up_next(json_text: str) -> UpNextData {
         },
     )
 
+    if selected_vid.is_none() && !tracks.is_empty() {
+        selected_vid = .Some(tracks[0u64].video_id.clone())
+    }
+
     if jptr_str(root, "/playerOverlays/playerOverlayRenderer/actions/0/likeButtonRenderer/likeStatus") is .Some(ls) {
-        current_like_status = if ls == "LIKE" {
-            .Some(.Like)
-        } else if ls == "DISLIKE" {
-            .Some(.Dislike)
-        } else {
-            .Some(.Indifferent)
-        }
+        current_like_status = parse_like_status_str(ls)
+    }
+    if current_like_status.is_none() {
+        current_like_status = extract_entity_like_status(root, selected_vid)
     }
 
     UpNextData {

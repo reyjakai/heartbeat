@@ -302,6 +302,32 @@ pub fn has_crlf_or_nul(s: str) -> bool {
     false
 }
 
+/// Strips only leading and trailing ASCII spaces, tabs, CR (`\r`), and LF (`\n`),
+/// preserving any internal line breaks or NUL bytes so injection checks still catch them.
+pub fn trim_outer_ws_crlf(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n {
+        let b: u8 = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let end: u64 = n
+    while end > start {
+        let b: u8 = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let slice: view str = s[start..end]
+    slice.to_owned()
+}
+
 /// Returns `true` if `s` contains any ASCII control character (`< 0x20` or `0x7f`).
 pub fn has_control_char(s: str) -> bool {
     let n: u64 = s.len()
@@ -456,7 +482,7 @@ priv fn host_matches_domain(host: str, domain: str) -> bool {
 }
 
 /// Validates that `url` is an HTTPS Google/YouTube media/artwork CDN URL
-/// (`*.googleusercontent.com`, `*.ggpht.com`, `*.ytimg.com`, `*.youtube.com`)
+/// (`*.googleusercontent.com`, `*.ggpht.com`, `*.ytimg.com`, `*.youtube.com`, `*.gstatic.com`)
 /// with no `@` userinfo and no control characters.
 pub fn is_trusted_media_url(url: str) -> bool {
     let .Some(host) = extract_https_host(url) else {
@@ -466,6 +492,7 @@ pub fn is_trusted_media_url(url: str) -> bool {
         || host_matches_domain(host, "ggpht.com")
         || host_matches_domain(host, "ytimg.com")
         || host_matches_domain(host, "youtube.com")
+        || host_matches_domain(host, "gstatic.com")
 }
 
 /// Validates that `url` is an HTTPS YouTube audio stream CDN URL

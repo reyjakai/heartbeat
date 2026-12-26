@@ -376,8 +376,18 @@ static SRWLOCK           g_state_lock = SRWLOCK_INIT;
 static YtmPendingOsState g_pending;
 
 // ============================================================================
-// Single-Instance Guard
+// Single-Instance Guard & Window Restore Helper
 // ============================================================================
+static void show_and_focus_window(HWND hwnd) {
+    if (hwnd == NULL || !IsWindow(hwnd)) return;
+    if (IsIconic(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+    }
+    SetForegroundWindow(hwnd);
+}
+
 int32_t ytm_os_single_instance_acquire(
     const uint8_t *mutex_name, size_t mutex_len,
     const uint8_t *win_title, size_t title_len
@@ -406,9 +416,7 @@ int32_t ytm_os_single_instance_acquire(
             if (wtitle != NULL) {
                 HWND existing = FindWindowW(NULL, wtitle);
                 if (existing != NULL) {
-                    ShowWindow(existing, SW_SHOW);
-                    ShowWindow(existing, SW_RESTORE);
-                    SetForegroundWindow(existing);
+                    show_and_focus_window(existing);
                 }
                 free(wtitle);
             }
@@ -724,7 +732,8 @@ static int smtc_uri_is_allowed_w(const wchar_t *url) {
     return smtc_host_matches_suffix_w(auth, host_len, L"googleusercontent.com") ||
            smtc_host_matches_suffix_w(auth, host_len, L"ggpht.com") ||
            smtc_host_matches_suffix_w(auth, host_len, L"ytimg.com") ||
-           smtc_host_matches_suffix_w(auth, host_len, L"youtube.com");
+           smtc_host_matches_suffix_w(auth, host_len, L"youtube.com") ||
+           smtc_host_matches_suffix_w(auth, host_len, L"gstatic.com");
 }
 
 static __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference *smtc_make_thumb_from_uri(const wchar_t *url) {
@@ -1326,12 +1335,7 @@ void ytm_os_allow_quit(int32_t allow) {
 }
 
 void ytm_os_show_window(void) {
-    HWND hwnd = load_main_hwnd();
-    if (hwnd != NULL && IsWindow(hwnd)) {
-        ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-    }
+    show_and_focus_window(load_main_hwnd());
 }
 
 void ytm_os_hide_window(void) {

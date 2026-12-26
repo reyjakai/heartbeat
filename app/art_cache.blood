@@ -7,6 +7,10 @@ namespace ytm_app
 /// Hard GPU texture budget (safely below D3D12 MAX_IMAGES = 256).
 pub const ART_CACHE_MAX_TEXTURES: u64 = 220u64
 
+/// Maximum number of thumbnails eagerly prefetched per page so huge lists
+/// (e.g. 900-track Liked Songs) never starve newer pages or evict pinned art.
+pub const ART_PREFETCH_PAGE_CAP: u64 = 48u64
+
 /// Hard upper bound on remembered failed artwork URLs.
 pub const ART_CACHE_MAX_FAILED: u64 = 512u64
 
@@ -95,11 +99,12 @@ priv fn record_failed_url(mut cache: ArtCache, url: str) {
     let _ = cache.failed.insert(url.clone())
 }
 
-/// UI-thread GPU texture cache with strict LRU eviction at `max_textures` (180).
+/// UI-thread GPU texture cache with strict LRU eviction at `max_textures` (220).
 pub struct ArtCache {
     pub entries: Map<str, ArtEntry>
-    pub pending: Set<str>
+    pub pending: Map<str, u64>
     pub failed: Set<str>
+    pub pinned_url: Option<str>
     pub tick: u64
     pub max_textures: u64
     pub pending_uploads: Vec<DecodedArt>
@@ -108,12 +113,18 @@ pub struct ArtCache {
 pub fn ArtCache.new() -> ArtCache {
     ArtCache {
         entries: Map.new<str, ArtEntry>(),
-        pending: Set.new<str>(),
+        pending: Map.new<str, u64>(),
         failed: Set.new<str>(),
+        pinned_url: .None,
         tick: 1u64,
         max_textures: ART_CACHE_MAX_TEXTURES,
         pending_uploads: [],
     }
+}
+
+/// Pins a URL (such as the signed-in user's account avatar) so LRU eviction never drops it.
+pub fn ArtCache.set_pinned_url(mut cache: ArtCache, url: Option<str>) {
+    cache.pinned_url = url.clone()
 }
 
 /// Read-only lookup used inside `draw` (never mutates state).
@@ -134,9 +145,10 @@ pub fn ArtCache.loaded_count(cache: ArtCache) -> u64 {
     cache.entries.len()
 }
 
-/// Touches an existing texture's LRU timestamp, or marks `url` as pending and returns `true`
+/// Touches an existing texture's LRU timestamp, or marks `url` as pending for `gen` and returns `true`
 /// when the caller should dispatch an `ArtReq.FetchArt` request to the artwork worker.
-pub fn ArtCache.request_or_touch(mut cache: ArtCache, url: str) -> bool {
+/// `gen == 0` denotes sticky/global art (account avatar, active playback queue).
+pub fn ArtCache.request_or_touch(mut cache: ArtCache, url: str, gen: u64) -> bool {
     if url.is_empty() {
         return false
     }
@@ -152,11 +164,23 @@ pub fn ArtCache.request_or_touch(mut cache: ArtCache, url: str) -> bool {
         cache.entries.insert(url.clone(), updated)
         return false
     }
-    if cache.pending.contains(url) || cache.failed.contains(url) {
+    if cache.failed.contains(url) {
         return false
     }
-    let _ = cache.pending.insert(url.clone())
+    if cache.pending.lookup(url) is .Some(pending_gen) {
+        if pending_gen == 0u64 || pending_gen == gen {
+            return false
+        }
+    }
+    cache.pending.insert(url.clone(), gen)
     true
+}
+
+/// Clears a pending entry when the artwork worker skipped a stale generation request.
+pub fn ArtCache.clear_pending(mut cache: ArtCache, url: str, gen: u64) {
+    if cache.pending.lookup(url) == .Some(gen) {
+        let _ = cache.pending.remove(url)
+    }
 }
 
 /// Records a decoded artwork from the background artwork worker for upload on the UI thread.
@@ -175,14 +199,17 @@ pub fn ArtCache.mark_failed(mut cache: ArtCache, url: str) {
     record_failed_url(mut cache, url)
 }
 
-/// Evicts the least-recently-used texture via `sh.release_image` while `entries.len() >= max_textures`.
+/// Evicts the least-recently-used texture via `sh.release_image` while `entries.len() >= max_textures`,
+/// never evicting `cache.pinned_url`.
 priv fn evict_lru_if_full(mut cache: ArtCache, mut sh: ui.Window) needs { ui.WindowHost } {
+    let pinned: Option<str> = cache.pinned_url.clone()
     while cache.entries.len() >= cache.max_textures {
         let oldest_key: str = ""
         let oldest_tick: u64 = std.u64.MAX
         let found: bool = false
         cache.entries.for_each { k, entry =>
-            if !found || entry.last_used < oldest_tick {
+            let is_pinned: bool = if pinned is .Some(pu) { pu == k } else { false }
+            if !is_pinned && (!found || entry.last_used < oldest_tick) {
                 found = true
                 oldest_tick = entry.last_used
                 oldest_key = k.clone()

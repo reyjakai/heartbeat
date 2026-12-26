@@ -737,6 +737,7 @@ int32_t ytm_auth_webview_run(const uint8_t *profile_dir, size_t profile_len) {
             if (endp != wpipe && *endp == L'\0' && raw_h != 0) {
                 HANDLE h = (HANDLE)(uintptr_t)raw_h;
                 if (h != INVALID_HANDLE_VALUE) {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
                     ctx->pipe_handle = h;
                 }
             }

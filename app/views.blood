@@ -998,8 +998,9 @@ priv fn draw_drawer(mut v: ui.View<Msg>, s: AppState) {
             }
             v.rect("dr_tab_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: border_st })
 
-            // Scrollable drawer body
-            v.scroll("drawer_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Scrollable drawer body (distinct scroll keys so Up Next and Lyrics keep separate scroll positions)
+            let drawer_scroll_key: str = if is_queue { "drawer_queue_scroll" } else { "drawer_lyrics_scroll" }
+            v.scroll(drawer_scroll_key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if is_queue {
                     v.col("q_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
                         if s.queue.is_empty() {
@@ -1114,6 +1115,14 @@ priv fn draw_drawer(mut v: ui.View<Msg>, s: AppState) {
 // 5. Bottom Player Bar (88px: Full-Width Seek Bar + Controls + Volume Slider)
 // ============================================================================
 
+priv fn vol_slider_ratio(ev: ui.DragEvent) -> f32 {
+    let span: f32 = ev.rect.w - 12.0
+    if span <= 1.0 {
+        return ev.ratio_x()
+    }
+    std.num.clamp<f32>((ev.x - (ev.rect.x + 6.0)) / span, 0.0f32, 1.0f32)
+}
+
 priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
     let border_st = v.style(ui.Style {
         bg: .Some(c_border_subtle()),
@@ -1178,8 +1187,8 @@ priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
             justify: .SpaceBetween,
             pad: ui.Insets.xy(20.0, 0.0),
         }) { mut v =>
-            // Left: Artwork + Track Meta + Codec + Like / Dislike (340px)
-            v.row("pl_left", ui.Box { w: .Fixed { pt: 340.0 }, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            // Left: Artwork + Track Meta + Codec + Like / Dislike (300px — balanced with pl_right)
+            v.row("pl_left", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
                 if s.current_track() is .Some(t) {
                     let thumb: str = t.card_thumbnail()
                     let liked: bool = t.like_status == .Like
@@ -1190,10 +1199,10 @@ priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
                     let a_st = v.style(ui.Style { color: .Some(c_text_secondary()), font: f_small() })
                     let c_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_micro() })
                     v.col("now_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text("nt", ytm_core.trunc_utf8(t.title, 26u64), t_st)
-                        v.text("na", ytm_core.trunc_utf8(t.artist, 30u64), a_st)
+                        v.text("nt", ytm_core.trunc_utf8(t.title, 23u64), t_st)
+                        v.text("na", ytm_core.trunc_utf8(t.artist, 27u64), a_st)
                         if !s.codec_label.is_empty() {
-                            v.text("nc", ytm_core.trunc_utf8(s.codec_label, 34u64), c_st)
+                            v.text("nc", ytm_core.trunc_utf8(s.codec_label, 30u64), c_st)
                         }
                     }
 
@@ -1366,14 +1375,14 @@ priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
                 }
             }
 
-            // Right: Mute/Vol% + 128px Interactive Volume Slider (260px)
+            // Right: Mute/Vol% + 128px Interactive Volume Slider (300px — balanced with pl_left)
             let vol_eff: f32 = if s.config.muted { 0.0f32 } else { std.num.clamp<f32>(s.config.volume, 0.0f32, 1.0f32) }
             let vol_pct: u32 = std.f32.round(s.config.volume * 100.0).to_u32()
             let vol_lbl: str = if s.config.muted { "🔇" } else { "🔊  ${vol_pct}%" }
             let dragging_v: bool = s.dragging_volume
 
             v.row("pl_right", ui.Box {
-                w: .Fixed { pt: 260.0 },
+                w: .Fixed { pt: 300.0 },
                 h: .Hug,
                 gap: 12.0,
                 align: .Center,
@@ -1419,11 +1428,12 @@ priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
                     c.arc(knob, 4.9, 0.0, FULL_CIRCLE_RAD, ring_s)
                 }
                 v.on_drag { ev =>
+                    let r: f32 = vol_slider_ratio(ev)
                     match ev.kind {
-                        .Start => .Some(.VolumeDrag { ratio: ev.ratio_x() }),
-                        .Move => .Some(.VolumeDrag { ratio: ev.ratio_x() }),
-                        .End => .Some(.VolumeCommit { ratio: ev.ratio_x() }),
-                        .Cancel => .Some(.VolumeCommit { ratio: ev.ratio_x() }),
+                        .Start => .Some(.VolumeDrag { ratio: r }),
+                        .Move => .Some(.VolumeDrag { ratio: r }),
+                        .End => .Some(.VolumeCommit { ratio: r }),
+                        .Cancel => .Some(.VolumeCommit { ratio: r }),
                     }
                 }
             }
@@ -1456,6 +1466,9 @@ priv fn draw_auth_modal(mut v: ui.View<Msg>, s: AppState) {
         justify: .Center,
         style: scrim_st,
     }) { mut v =>
+        // Clicking the backdrop outside auth_card dismisses the modal
+        v.on_click(.CloseAuthModal)
+
         // Modal-scoped keys so Escape and Ctrl+Q work even when cookie_input is unfocused
         let no_mod = ui.Mods {}
         let cmd_mod = ui.Mods { cmd: true }
@@ -1588,6 +1601,14 @@ priv fn draw_auth_modal(mut v: ui.View<Msg>, s: AppState) {
                 }
             }
         }
+        // Absorb pointer clicks on auth_card so clicks inside never dismiss via auth_scrim
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { .. } => .Take,
+                .Up { .. } => .Take,
+                _ => .Pass,
+            }
+        }
     }
 }
 
@@ -1607,10 +1628,6 @@ priv fn register_shortcuts(mut v: ui.View<Msg>, s: AppState) {
     v.key(.Char { ch: 107u32 }, cmd_mod, .FocusSearch)
     v.key(.Char { ch: 75u32 }, cmd_mod, .FocusSearch)
 
-    if s.show_auth_modal && !s.cookie_focused {
-        v.key(.Escape, no_mod, .CloseAuthModal)
-    }
-
     // Single-key media shortcuts disabled while typing in Search or Cookie input
     if !s.search_focused && !s.cookie_focused {
         v.key(.Space, no_mod, .TogglePlayPause)
@@ -1623,10 +1640,16 @@ priv fn register_shortcuts(mut v: ui.View<Msg>, s: AppState) {
         v.key(.Down, no_mod, .VolumeDelta { delta: -0.05f32 })
         v.key(.Char { ch: 109u32 }, no_mod, .ToggleMute)
         v.key(.Char { ch: 77u32 }, no_mod, .ToggleMute)
+        v.key(.Char { ch: 77u32 }, shift_mod, .ToggleMute)
+        v.key(.Char { ch: 109u32 }, shift_mod, .ToggleMute)
         v.key(.Char { ch: 113u32 }, no_mod, .ToggleDrawer)
         v.key(.Char { ch: 81u32 }, no_mod, .ToggleDrawer)
+        v.key(.Char { ch: 81u32 }, shift_mod, .ToggleDrawer)
+        v.key(.Char { ch: 113u32 }, shift_mod, .ToggleDrawer)
         v.key(.Char { ch: 108u32 }, no_mod, .ToggleLike)
         v.key(.Char { ch: 76u32 }, no_mod, .ToggleLike)
+        v.key(.Char { ch: 76u32 }, shift_mod, .ToggleLike)
+        v.key(.Char { ch: 108u32 }, shift_mod, .ToggleLike)
     }
 }
 
