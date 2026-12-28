@@ -14,6 +14,11 @@ pub shareable extern service YtmSys {
     fn unix_secs() -> u64 = "ytm_unix_secs"
     fn spawn_auth_window(mut out_json: [u8]) -> i32 = "ytm_spawn_auth_window"
     fn get_clipboard_text(mut out: [u8]) -> i32 = "ytm_get_clipboard_text"
+    fn http_download_update(
+        url: [u8],
+        dest_path: [u8],
+        expected_sha256: [u8],
+    ) -> i32 = "ytm_http_download_update"
 
     // Hardware SIMD Image Decode & Downscale via WIC (ytm_wic.c)
     fn wic_decode_rgba(in_bytes: [u8], max_dim: u32, mut out_wh: [u32], mut out_rgba: [u8]) -> i32 = "ytm_wic_decode_rgba"
@@ -79,6 +84,8 @@ pub shareable extern service YtmSys {
     fn os_get_window_placement(mut out_vals: [i32]) -> i32 = "ytm_os_get_window_placement"
     fn os_restore_window_placement(x: i32, y: i32, w: i32, h: i32) = "ytm_os_restore_window_placement"
     fn os_maximize_window() = "ytm_os_maximize_window"
+    fn os_cleanup_old_update() = "ytm_os_cleanup_old_update"
+    fn os_apply_update_and_relaunch(staged_exe_path: [u8]) -> i32 = "ytm_os_apply_update_and_relaunch"
     fn os_tray_set_tooltip(tip: [u8]) = "ytm_os_tray_set_tooltip"
     fn os_smtc_update_metadata(
         title: [u8],
@@ -570,6 +577,22 @@ pub fn os_restore_window_placement(x: i32, y: i32, w: i32, h: i32) needs { YtmSy
 
 pub fn os_maximize_window() needs { YtmSys } {
     YtmSys.os_maximize_window()
+}
+
+pub fn http_download_update(url: str, dest_path: str, expected_sha256: str) -> bool needs { YtmSys } {
+    let ub = std.bytes.of_str(url)
+    let pb = std.bytes.of_str(dest_path)
+    let sb = std.bytes.of_str(expected_sha256)
+    YtmSys.http_download_update(ub.view_of(), pb.view_of(), sb.view_of()) != 0
+}
+
+pub fn os_cleanup_old_update() needs { YtmSys } {
+    YtmSys.os_cleanup_old_update()
+}
+
+pub fn os_apply_update_and_relaunch(staged_exe_path: str) -> bool needs { YtmSys } {
+    let pb = std.bytes.of_str(staged_exe_path)
+    YtmSys.os_apply_update_and_relaunch(pb.view_of()) != 0
 }
 
 pub fn os_tray_set_tooltip(tip: str) needs { YtmSys } {

@@ -825,6 +825,8 @@ test "AppConfig decodes legacy config.json and round-trips multi-monitor placeme
     assert !legacy.window_maximized
     assert !legacy.window_fullscreen
     assert !legacy.audio_fade
+    assert legacy.check_for_updates
+    assert legacy.skipped_update_version.is_empty()
 
     let saved: AppConfig = AppConfig {
         volume: 0.65,
@@ -834,6 +836,8 @@ test "AppConfig decodes legacy config.json and round-trips multi-monitor placeme
         minimize_to_tray: true,
         autoplay_radio: true,
         audio_fade: false,
+        check_for_updates: false,
+        skipped_update_version: "0.4.0",
         window_has_placement: true,
         window_x: -1850,
         window_y: 120,
@@ -852,6 +856,8 @@ test "AppConfig decodes legacy config.json and round-trips multi-monitor placeme
         assert false
         return
     }
+    assert !rt.check_for_updates
+    assert rt.skipped_update_version == "0.4.0"
     assert rt.window_has_placement
     assert rt.window_x == -1850
     assert rt.window_y == 120
@@ -859,6 +865,57 @@ test "AppConfig decodes legacy config.json and round-trips multi-monitor placeme
     assert rt.window_h == 900
     assert rt.window_maximized
     assert rt.window_fullscreen
+}
+
+test "SemVer comparison and GitHub latest release parser validate update metadata" {
+    assert is_newer_version("0.2.0", "0.3.0")
+    assert is_newer_version("0.3.0", "v0.3.1")
+    assert is_newer_version("0.3.0", "1.0.0")
+    assert !is_newer_version("0.3.0", "0.3.0")
+    assert !is_newer_version("0.3.0", "0.2.9")
+
+    assert is_trusted_update_url("https://github.com/reyjakai/heartbeat/releases/download/v0.4.0/heartbeat.exe")
+    assert is_trusted_update_url("https://objects.githubusercontent.com/github-production-release-asset/foo")
+    assert !is_trusted_update_url("http://github.com/reyjakai/heartbeat/releases/download/v0.4.0/heartbeat.exe")
+    assert !is_trusted_update_url("https://evil.example/heartbeat.exe")
+
+    let rel_json: str = r#"{
+        "tag_name": "v0.4.0",
+        "html_url": "https://github.com/reyjakai/heartbeat/releases/tag/v0.4.0",
+        "draft": false,
+        "prerelease": false,
+        "body": "Heartbeat v0.4.0\n- Faster startup",
+        "assets": [
+            {
+                "name": "heartbeat.exe",
+                "size": 5535232,
+                "digest": "sha256:34e19ec860bedd6ce45dd0f8b6d6de2103263769cfd89f31c356c269a158d1ce",
+                "browser_download_url": "https://github.com/reyjakai/heartbeat/releases/download/v0.4.0/heartbeat.exe"
+            }
+        ]
+    }"#
+    let .Some(info) = parse_github_latest_release(rel_json) else {
+        assert false
+        return
+    }
+    assert info.version == "0.4.0"
+    assert info.tag == "v0.4.0"
+    assert info.asset_size == 5535232u64
+    assert info.expected_sha256 == .Some("34e19ec860bedd6ce45dd0f8b6d6de2103263769cfd89f31c356c269a158d1ce")
+
+    // Draft or untrusted asset host must be rejected
+    let bad_json: str = r#"{
+        "tag_name": "v0.9.0",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {
+                "name": "heartbeat.exe",
+                "browser_download_url": "https://attacker.example/heartbeat.exe"
+            }
+        ]
+    }"#
+    assert parse_github_latest_release(bad_json).is_none()
 }
 
 

@@ -21,6 +21,7 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
             return 0u8
         }
         has_mutex = true
+        ytm_native.os_cleanup_old_update()
     }
     defer {
         if has_mutex {
@@ -100,7 +101,7 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
 
         // Kick off WASAPI audio init asynchronously on play_worker before opening the UI window
         let _ = play_req_ch.send(.InitAudio { volume: init_vol, muted: init_muted, fade: init_fade })
-        state.bootstrap(api_req_ch)
+        state.bootstrap(api_req_ch, !is_smoke)
 
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()

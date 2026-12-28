@@ -1,5 +1,8 @@
 namespace ytm_core;
 
+pub const APP_VERSION: str = "0.3.0";
+pub const GITHUB_LATEST_RELEASE_API: str = "https://api.github.com/repos/reyjakai/heartbeat/releases/latest";
+
 @derive(Copy, Eq, std.Json)
 pub enum RepeatMode {
     Off,
@@ -15,7 +18,7 @@ pub fn RepeatMode.cycle(m: RepeatMode) -> RepeatMode {
     }
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct AppConfig {
     pub volume: f32 = 0.75,
     pub muted: bool = false,
@@ -24,6 +27,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool = true,
     pub autoplay_radio: bool = true,
     pub audio_fade: bool = false,
+    pub check_for_updates: bool = true,
+    pub skipped_update_version: str = "",
     pub window_has_placement: bool = false,
     pub window_x: i32 = 0,
     pub window_y: i32 = 0,
@@ -31,6 +36,16 @@ pub struct AppConfig {
     pub window_h: i32 = 820,
     pub window_maximized: bool = false,
     pub window_fullscreen: bool = false,
+}
+
+pub struct UpdateReleaseInfo {
+    pub version: str,
+    pub tag: str,
+    pub html_url: str,
+    pub download_url: str,
+    pub asset_size: u64,
+    pub expected_sha256: Option<str>,
+    pub notes: str,
 }
 
 pub fn AppConfig.default() -> AppConfig {

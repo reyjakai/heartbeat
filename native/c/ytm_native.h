@@ -45,6 +45,11 @@ void     ytm_http_free(uint64_t handle);
 uint64_t ytm_unix_secs(void);
 int32_t  ytm_spawn_auth_window(uint8_t *out_json, size_t out_len);
 int32_t  ytm_get_clipboard_text(uint8_t *out, size_t out_len);
+int32_t  ytm_http_download_update(
+    const uint8_t *url, size_t url_len,
+    const uint8_t *dest_path, size_t dest_len,
+    const uint8_t *expected_sha256, size_t sha_len
+);
 
 // ============================================================================
 // Hardware SIMD Image Decode & Downscale via WIC (ytm_wic.c)
@@ -134,6 +139,8 @@ int32_t  ytm_os_is_window_visible(void);
 int32_t  ytm_os_get_window_placement(int32_t *out_vals, size_t len);
 void     ytm_os_restore_window_placement(int32_t x, int32_t y, int32_t w, int32_t h);
 void     ytm_os_maximize_window(void);
+void     ytm_os_cleanup_old_update(void);
+int32_t  ytm_os_apply_update_and_relaunch(const uint8_t *staged_exe_path, size_t path_len);
 void     ytm_os_tray_set_tooltip(const uint8_t *tip, size_t tip_len);
 void     ytm_os_smtc_update_metadata(
     const uint8_t *title, size_t title_len,

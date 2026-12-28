@@ -139,7 +139,7 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: AppState) {
                     })
                     v.col("brand_txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                         v.text("name", "Heartbeat", b_title)
-                        v.text("sub", "Blood • D3D12", b_sub)
+                        v.text("sub", "v${ytm_core.APP_VERSION} • Blood", b_sub)
                     }
                 }
 
@@ -210,6 +210,23 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: AppState) {
                     v.on_click(.ToggleAudioFade)
                     v.text("lbl", "Play/Pause Fade", tray_lbl)
                     v.text("val", if fade_on { "ON" } else { "OFF" }, fade_val)
+                }
+
+                let upd_on: bool = s.config.check_for_updates
+                let upd_val = v.style(ui.Style {
+                    color: .Some(if upd_on { c_success() } else { c_text_muted() }),
+                    font: f_small_bold(),
+                })
+                v.row("upd_toggle", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    align: .Center,
+                    justify: .SpaceBetween,
+                    style: tray_st,
+                }) { mut v =>
+                    v.on_click(.ToggleCheckForUpdates)
+                    v.text("lbl", "Startup Updates", tray_lbl)
+                    v.text("val", if upd_on { "ON" } else { "OFF" }, upd_val)
                 }
 
                 let hint_st = v.style(ui.Style {
@@ -1831,7 +1848,148 @@ priv fn draw_auth_modal(mut v: ui.View<Msg>, s: AppState) {
 }
 
 // ============================================================================
-// 7. Keyboard Shortcuts + Top-Level Root Entry Point
+// 7. Auto-Update Modal Overlay
+// ============================================================================
+
+priv fn draw_update_modal(mut v: ui.View<Msg>, s: AppState) {
+    let .Some(rel) = s.available_update else {
+        return
+    }
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(c_overlay_scrim()),
+        overlay: true,
+        blocks_input: true,
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        border: .Some(c_border_strong()),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(24.0),
+    })
+
+    v.col("upd_scrim", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: scrim_st,
+    }) { mut v =>
+        v.on_click(.DismissUpdateModal)
+        v.key(.Escape, ui.Mods {}, .DismissUpdateModal)
+
+        v.col("upd_card", ui.Box {
+            w: .Fixed { pt: 480.0 },
+            h: .Hug,
+            gap: 14.0,
+            style: card_st,
+        }) { mut v =>
+            let title_st = v.style(ui.Style {
+                color: .Some(c_text_primary()),
+                font: f_title(),
+            })
+            let sub_st = v.style(ui.Style {
+                color: .Some(c_text_secondary()),
+                font: f_body(),
+            })
+            let muted_st = v.style(ui.Style {
+                color: .Some(c_text_muted()),
+                font: f_small(),
+            })
+            let notes_box_st = v.style(ui.Style {
+                bg: .Some(c_bg_base()),
+                border: .Some(c_border_subtle()),
+                border_w: 1.0,
+                radius: 8.0,
+                pad: ui.Insets.all(12.0),
+            })
+
+            v.col("upd_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("t", "Update Available — Heartbeat v${rel.version}", title_st)
+                let size_mb: f64 = rel.asset_size.to_f64() / (1024.0 * 1024.0)
+                let size_x10: u64 = std.f64.round(size_mb * 10.0).to_u64()
+                let whole: u64 = size_x10 / 10u64
+                let frac: u64 = size_x10 % 10u64
+                let meta_txt: str = if rel.asset_size > 0u64 {
+                    "Current: v${ytm_core.APP_VERSION}  →  New: v${rel.version}  (${whole}.${frac} MB)"
+                } else {
+                    "Current: v${ytm_core.APP_VERSION}  →  New: v${rel.version}"
+                }
+                v.text("sub", meta_txt, sub_st)
+            }
+
+            if !rel.notes.is_empty() {
+                v.col("upd_notes", ui.Box { w: .Fill, h: .Hug, style: notes_box_st }) { mut v =>
+                    v.text("nt", ytm_core.trunc_utf8(rel.notes, 340u64), muted_st)
+                }
+            }
+
+            if s.update_error is .Some(err) {
+                let err_st = v.style(ui.Style {
+                    color: .Some(c_accent()),
+                    font: f_small_bold(),
+                })
+                v.text("upd_err", err, err_st)
+            }
+
+            let primary_st = v.style(ui.Style {
+                bg: .Some(c_accent()),
+                hover_bg: .Some(c_accent_hover()),
+                radius: 6.0,
+                pad: ui.Insets.xy(16.0, 9.0),
+                color: .Some(c_text_primary()),
+                font: f_body_bold(),
+                text_align: .Some(.Center),
+            })
+            let sec_st = v.style(ui.Style {
+                bg: .Some(c_bg_elevated()),
+                hover_bg: .Some(c_bg_hover()),
+                radius: 6.0,
+                pad: ui.Insets.xy(14.0, 9.0),
+                color: .Some(c_text_primary()),
+                font: f_small_bold(),
+                text_align: .Some(.Center),
+            })
+            let ghost_st = v.style(ui.Style {
+                bg: .Some(c_bg_surface()),
+                hover_bg: .Some(c_bg_hover()),
+                border: .Some(c_border_subtle()),
+                border_w: 1.0,
+                radius: 6.0,
+                pad: ui.Insets.xy(12.0, 7.0),
+                color: .Some(c_text_muted()),
+                font: f_small(),
+                text_align: .Some(.Center),
+            })
+
+            let upd_lbl: str = if s.update_busy {
+                "Downloading & verifying..."
+            } else {
+                "Update & Restart"
+            }
+            v.row("upd_primary_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.button_box("btn_upd_now", upd_lbl, .Fill, .Hug, primary_st, .AcceptUpdate)
+                v.button_box("btn_upd_later", "Not Now", .Fixed { pt: 110.0 }, .Hug, sec_st, .DismissUpdateModal)
+            }
+
+            v.row("upd_ignore_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.button_box("btn_upd_skip", "Skip v${rel.version}", .Fill, .Hug, ghost_st, .SkipUpdateVersion)
+                v.button_box("btn_upd_disable", "Don't Ask Again", .Fill, .Hug, ghost_st, .DisableUpdateChecks)
+            }
+        }
+        // Absorb pointer clicks on upd_card so clicks inside never dismiss via upd_scrim
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { .. } => .Take,
+                .Up { .. } => .Take,
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Keyboard Shortcuts + Top-Level Root Entry Point
 // ============================================================================
 
 priv fn register_shortcuts(mut v: ui.View<Msg>, s: AppState) {
@@ -1894,6 +2052,8 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.show_auth_modal {
             draw_auth_modal(mut v, s)
+        } else if s.show_update_modal {
+            draw_update_modal(mut v, s)
         }
     }
 }

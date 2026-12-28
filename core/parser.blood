@@ -1437,3 +1437,92 @@ pub fn parse_auth_cookie_pairs(json_text: str) -> Vec<(str, str)> {
     }
     pairs
 }
+
+priv fn parse_sha256_digest_hex(raw: str) -> Option<str> {
+    let hex_part: str = if raw.starts_with("sha256:") {
+        let v: view str = raw[7u64..raw.len()]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+    if hex_part.len() != 64u64 {
+        return .None
+    }
+    for i in 0u64..64u64 {
+        let b: u8 = hex_part.byte(i)
+        let ok: bool = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok {
+            return .None
+        }
+    }
+    .Some(move hex_part)
+}
+
+/// Parses a GitHub `/releases/latest` JSON payload and extracts the `heartbeat.exe` asset
+/// if valid, non-draft, non-prerelease, and hosted on an allowlisted GitHub origin.
+pub fn parse_github_latest_release(json_text: str) -> Option<UpdateReleaseInfo> {
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+
+    if root.get("draft") is .Some(dn) && dn.as_bool() == .Some(true) {
+        return .None
+    }
+    if root.get("prerelease") is .Some(pn) && pn.as_bool() == .Some(true) {
+        return .None
+    }
+
+    let .Some(tag) = node_non_empty_str(root, "tag_name") else {
+        return .None
+    }
+    let version: str = normalize_semver(tag)
+    if parse_semver_triple(version).is_none() {
+        return .None
+    }
+
+    let html_url: str = node_non_empty_str(root, "html_url") ?? "https://github.com/reyjakai/heartbeat/releases/latest"
+    let notes: str = if root.get("body") is .Some(bn) && bn.as_str() is .Some(bs) { bs } else { "" }
+
+    let .Some(assets) = root.get("assets") else {
+        return .None
+    }
+    if !assets.is_array() {
+        return .None
+    }
+
+    let it: std.json.DocElems = assets.elems()
+    while it.next(assets) is .Some(asset) {
+        let name: str = node_non_empty_str(asset, "name") ?? ""
+        if name != "heartbeat.exe" {
+            continue
+        }
+        let .Some(dl_url) = node_non_empty_str(asset, "browser_download_url") else {
+            continue
+        }
+        if !is_trusted_update_url(dl_url) {
+            continue
+        }
+        let sz: u64 = node_u64_or_str(asset, "size") ?? 0u64
+        let sha_opt: Option<str> = if node_non_empty_str(asset, "digest") is .Some(dig) {
+            parse_sha256_digest_hex(dig)
+        } else {
+            .None
+        }
+        return .Some(UpdateReleaseInfo {
+            version: move version,
+            tag: move tag,
+            html_url: move html_url,
+            download_url: move dl_url,
+            asset_size: sz,
+            expected_sha256: move sha_opt,
+            notes: move notes,
+        })
+    }
+
+    .None
+}

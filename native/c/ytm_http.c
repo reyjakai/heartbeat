@@ -645,7 +645,6 @@ int32_t ytm_local_appdata(uint8_t *out, size_t out_len) {
     return (int32_t)written;
 }
 
-// ============================================================================
 // Windows DPAPI (CryptProtectData / CryptUnprotectData)
 // ============================================================================
 
@@ -1238,4 +1237,335 @@ int32_t ytm_get_clipboard_text(uint8_t *out, size_t out_len) {
         return -1;
     }
     return (int32_t)written;
+}
+
+// ============================================================================
+// Verified Auto-Update Binary Download (Strict GitHub Allowlist + SHA-256)
+// ============================================================================
+
+static int update_url_is_allowed_w(const wchar_t *whost, const wchar_t *wpath) {
+    if (!whost || !wpath) return 0;
+    if (_wcsicmp(whost, L"github.com") == 0) {
+        return _wcsnicmp(wpath, L"/reyjakai/heartbeat/releases/", 29) == 0;
+    }
+    if (_wcsicmp(whost, L"objects.githubusercontent.com") == 0 ||
+        _wcsicmp(whost, L"release-assets.githubusercontent.com") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int32_t ytm_http_download_update(
+    const uint8_t *url, size_t url_len,
+    const uint8_t *dest_path, size_t dest_len,
+    const uint8_t *expected_sha256, size_t sha_len
+) {
+    if (!url || url_len == 0 || !dest_path || dest_len == 0) return 0;
+    if (bytes_contain_crlf_or_nul(url, url_len) ||
+        bytes_contain_crlf_or_nul(dest_path, dest_len) ||
+        bytes_contain_crlf_or_nul(expected_sha256, sha_len)) {
+        return 0;
+    }
+
+    int wurl_len = 0;
+    wchar_t *cur_url = utf8_to_wide_alloc(url, url_len, &wurl_len);
+    int wdest_len = 0;
+    wchar_t *wdest = utf8_to_wide_alloc(dest_path, dest_len, &wdest_len);
+    if (!cur_url || wurl_len == 0 || !wdest || wdest_len == 0) {
+        free(cur_url);
+        free(wdest);
+        return 0;
+    }
+
+    // Use a dedicated session WITHOUT auto-decompression so binary bytes & SHA-256 stay exact
+    HINTERNET hSess = WinHttpOpen(
+        L"Heartbeat-Updater/0.3",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0
+    );
+    if (!hSess) {
+        free(cur_url);
+        free(wdest);
+        return 0;
+    }
+    WinHttpSetTimeouts(hSess, 10000, 10000, 30000, 30000);
+
+    HINTERNET hConn = NULL;
+    HINTERNET hReq = NULL;
+    int got_200 = 0;
+
+    // Manually follow up to 5 HTTPS redirects, enforcing strict GitHub host allowlist on EVERY hop
+    for (int hop = 0; hop < 6; hop++) {
+        URL_COMPONENTSW uc;
+        memset(&uc, 0, sizeof(uc));
+        uc.dwStructSize = sizeof(uc);
+        uc.dwHostNameLength = (DWORD)-1;
+        uc.dwUrlPathLength = (DWORD)-1;
+        uc.dwExtraInfoLength = (DWORD)-1;
+        uc.dwUserNameLength = (DWORD)-1;
+        uc.dwPasswordLength = (DWORD)-1;
+
+        if (!WinHttpCrackUrl(cur_url, (DWORD)wcslen(cur_url), 0, &uc) ||
+            uc.dwHostNameLength == 0 ||
+            uc.nScheme != INTERNET_SCHEME_HTTPS ||
+            uc.dwUserNameLength > 0 ||
+            uc.dwPasswordLength > 0) {
+            break;
+        }
+
+        wchar_t *whost = (wchar_t *)malloc(((size_t)uc.dwHostNameLength + 1) * sizeof(wchar_t));
+        size_t plen = uc.dwUrlPathLength;
+        size_t elen = uc.dwExtraInfoLength;
+        wchar_t *wpath = (wchar_t *)malloc(((plen > 0 ? plen : 1) + elen + 1) * sizeof(wchar_t));
+        if (!whost || !wpath) {
+            free(whost);
+            free(wpath);
+            break;
+        }
+        memcpy(whost, uc.lpszHostName, uc.dwHostNameLength * sizeof(wchar_t));
+        whost[uc.dwHostNameLength] = L'\0';
+        size_t wp = 0;
+        if (plen > 0) {
+            memcpy(wpath, uc.lpszUrlPath, plen * sizeof(wchar_t));
+            wp = plen;
+        } else {
+            wpath[0] = L'/';
+            wp = 1;
+        }
+        if (elen > 0 && uc.lpszExtraInfo) {
+            memcpy(wpath + wp, uc.lpszExtraInfo, elen * sizeof(wchar_t));
+            wp += elen;
+        }
+        wpath[wp] = L'\0';
+
+        if (!update_url_is_allowed_w(whost, wpath)) {
+            free(whost);
+            free(wpath);
+            break;
+        }
+
+        hConn = WinHttpConnect(hSess, whost, uc.nPort, 0);
+        free(whost);
+        if (!hConn) {
+            free(wpath);
+            break;
+        }
+
+        hReq = WinHttpOpenRequest(
+            hConn, L"GET", wpath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE
+        );
+        free(wpath);
+        if (!hReq) {
+            WinHttpCloseHandle(hConn);
+            hConn = NULL;
+            break;
+        }
+
+        DWORD no_cookies = WINHTTP_DISABLE_COOKIES;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &no_cookies, sizeof(no_cookies));
+        DWORD no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &no_redir, sizeof(no_redir));
+
+        BOOL ok = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        if (ok) ok = WinHttpReceiveResponse(hReq, NULL);
+        if (!ok) {
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            hReq = NULL;
+            hConn = NULL;
+            break;
+        }
+
+        DWORD status = 0;
+        DWORD status_sz = sizeof(status);
+        if (!WinHttpQueryHeaders(
+                hReq,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &status,
+                &status_sz,
+                WINHTTP_NO_HEADER_INDEX)) {
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            hReq = NULL;
+            hConn = NULL;
+            break;
+        }
+
+        if (status == 200) {
+            got_200 = 1;
+            break;
+        }
+
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            DWORD loc_sz = 0;
+            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, NULL, &loc_sz, WINHTTP_NO_HEADER_INDEX);
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && loc_sz > 0 && loc_sz < 16384) {
+                wchar_t *next_url = (wchar_t *)malloc(loc_sz + sizeof(wchar_t));
+                if (next_url && WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, next_url, &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                    next_url[loc_sz / sizeof(wchar_t)] = L'\0';
+                    free(cur_url);
+                    cur_url = next_url;
+                    WinHttpCloseHandle(hReq);
+                    WinHttpCloseHandle(hConn);
+                    hReq = NULL;
+                    hConn = NULL;
+                    continue;
+                }
+                free(next_url);
+            }
+        }
+
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        hReq = NULL;
+        hConn = NULL;
+        break;
+    }
+
+    if (!got_200 || !hReq) {
+        if (hReq) WinHttpCloseHandle(hReq);
+        if (hConn) WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+        free(cur_url);
+        free(wdest);
+        return 0;
+    }
+
+    wchar_t *wpart = (wchar_t *)malloc(((size_t)wdest_len + 6) * sizeof(wchar_t));
+    if (!wpart) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+        free(cur_url);
+        free(wdest);
+        return 0;
+    }
+    memcpy(wpart, wdest, (size_t)wdest_len * sizeof(wchar_t));
+    wcscpy(wpart + wdest_len, L".part");
+
+    HANDLE hOut = CreateFileW(wpart, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) {
+        free(wpart);
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+        free(cur_url);
+        free(wdest);
+        return 0;
+    }
+
+    HCRYPTPROV hProv = 0;
+    HCRYPTHASH hHash = 0;
+    int hash_active = 0;
+    if (expected_sha256 && sha_len == 64) {
+        if (CryptAcquireContextW(&hProv, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT | CRYPT_SILENT)) {
+            if (CryptCreateHash(hProv, CALG_SHA_256, 0, 0, &hHash)) {
+                hash_active = 1;
+            }
+        }
+    }
+
+    const uint64_t MAX_UPDATE_BYTES = 64ULL * 1024ULL * 1024ULL;
+    uint8_t *io_buf = (uint8_t *)malloc(65536);
+    uint64_t total_written = 0;
+    uint8_t magic[2] = {0, 0};
+    int dl_ok = (io_buf != NULL && (!(expected_sha256 && sha_len == 64) || hash_active));
+
+    while (dl_ok) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) {
+            dl_ok = 0;
+            break;
+        }
+        if (avail == 0) break;
+        while (avail > 0) {
+            DWORD chunk = avail > 65536u ? 65536u : avail;
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, io_buf, chunk, &got)) {
+                dl_ok = 0;
+                break;
+            }
+            if (got == 0) {
+                avail = 0;
+                break;
+            }
+            if (total_written + (uint64_t)got > MAX_UPDATE_BYTES) {
+                dl_ok = 0;
+                break;
+            }
+            if (total_written == 0 && got >= 2) {
+                magic[0] = io_buf[0];
+                magic[1] = io_buf[1];
+            } else if (total_written == 0 && got == 1) {
+                magic[0] = io_buf[0];
+            } else if (total_written == 1 && got >= 1) {
+                magic[1] = io_buf[0];
+            }
+            if (hash_active && !CryptHashData(hHash, io_buf, got, 0)) {
+                dl_ok = 0;
+                break;
+            }
+            DWORD wr = 0;
+            if (!WriteFile(hOut, io_buf, got, &wr, NULL) || wr != got) {
+                dl_ok = 0;
+                break;
+            }
+            total_written += (uint64_t)got;
+            avail -= got;
+        }
+    }
+
+    free(io_buf);
+    CloseHandle(hOut);
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSess);
+
+    // Require valid Windows PE header ('MZ') and plausible executable size (>= 256 KiB)
+    if (dl_ok && (total_written < 262144ULL || magic[0] != 'M' || magic[1] != 'Z')) {
+        dl_ok = 0;
+    }
+
+    // Verify exact SHA-256 digest against GitHub Releases metadata when provided
+    if (dl_ok && expected_sha256 && sha_len == 64) {
+        BYTE digest[32];
+        DWORD dlen = sizeof(digest);
+        if (!hash_active || !CryptGetHashParam(hHash, HP_HASHVAL, digest, &dlen, 0) || dlen != 32) {
+            dl_ok = 0;
+        } else {
+            static const char HEX[] = "0123456789abcdef";
+            char actual[65];
+            for (int i = 0; i < 32; i++) {
+                actual[i * 2] = HEX[(digest[i] >> 4) & 0xF];
+                actual[i * 2 + 1] = HEX[digest[i] & 0xF];
+            }
+            actual[64] = '\0';
+            for (int i = 0; i < 64; i++) {
+                if (tolower((unsigned char)actual[i]) != tolower((unsigned char)expected_sha256[i])) {
+                    dl_ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (hHash) CryptDestroyHash(hHash);
+    if (hProv) CryptReleaseContext(hProv, 0);
+
+    if (dl_ok) {
+        if (!MoveFileExW(wpart, wdest, MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(wpart);
+            dl_ok = 0;
+        }
+    } else {
+        DeleteFileW(wpart);
+    }
+
+    free(wpart);
+    free(cur_url);
+    free(wdest);
+    return dl_ok ? 1 : 0;
 }

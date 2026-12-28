@@ -17,6 +17,8 @@ pub enum WorkReq {
     FetchLyrics { video_id: str, browse_id: str }
     SetLike { video_id: str, status: ytm_core.LikeStatus }
     FetchAccountInfo
+    CheckForUpdates
+    DownloadUpdate { release: ytm_core.UpdateReleaseInfo }
     Shutdown
 }
 
@@ -86,6 +88,8 @@ pub enum WorkResp {
         failed: u64,
         cancelled: bool,
     }
+    UpdateAvailable { release: ytm_core.UpdateReleaseInfo }
+    UpdateInstallResult { ok: bool, staged_path: str, error: str }
 }
 
 pub const ART_GEN_SHUTDOWN: u64 = std.u64.MAX
@@ -283,6 +287,38 @@ pub fn run_api_worker(
                     .Err(_) => .None,
                 }
                 send_resp(resp_ch, .AccountLoaded { info: move info })
+            }
+            .CheckForUpdates => {
+                if ytm_client.check_latest_release() is .Some(rel) {
+                    if ytm_core.is_newer_version(ytm_core.APP_VERSION, rel.version) {
+                        send_resp(resp_ch, .UpdateAvailable { release: move rel })
+                    }
+                }
+            }
+            .DownloadUpdate { release } => {
+                let .Some(staged_path) = ytm_client.update_staged_exe_path() else {
+                    send_resp(resp_ch, .UpdateInstallResult {
+                        ok: false,
+                        staged_path: "",
+                        error: "Could not resolve LocalAppData update folder.",
+                    })
+                    continue
+                }
+                let sha: str = release.expected_sha256 ?? ""
+                let ok: bool = ytm_native.http_download_update(release.download_url, staged_path, sha)
+                if ok {
+                    send_resp(resp_ch, .UpdateInstallResult {
+                        ok: true,
+                        staged_path: move staged_path,
+                        error: "",
+                    })
+                } else {
+                    send_resp(resp_ch, .UpdateInstallResult {
+                        ok: false,
+                        staged_path: "",
+                        error: "Failed to download or verify the update binary.",
+                    })
+                }
             }
         }
     }

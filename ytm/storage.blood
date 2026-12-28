@@ -173,6 +173,14 @@ pub fn cleanup_stale_auth_webview_dirs() needs { ytm_native.YtmSys, std.sys.Fs }
     }
 }
 
+/// Returns `%LOCALAPPDATA%\heartbeat\update\heartbeat-new.exe`, creating the directory if needed.
+pub fn update_staged_exe_path() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(app_dir) = app_data_dir() else { return .None }
+    let dir: str = join_path(app_dir, "update")
+    let _ = ensure_dir(dir)
+    .Some(join_path(dir, "heartbeat-new.exe"))
+}
+
 /// Returns `%LOCALAPPDATA%\heartbeat\config.json`.
 pub fn config_path() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
     let .Some(app_dir) = app_data_dir() else { return .None }

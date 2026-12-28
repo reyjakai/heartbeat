@@ -1663,6 +1663,106 @@ void ytm_os_maximize_window(void) {
 }
 
 // ============================================================================
+// Atomic Self-Update Swap & Relaunch
+// ============================================================================
+
+void ytm_os_cleanup_old_update(void) {
+    wchar_t cur_exe[32768];
+    DWORD len = GetModuleFileNameW(NULL, cur_exe, 32760);
+    if (len == 0 || len >= 32750) return;
+
+    wchar_t *bak_exe = (wchar_t *)malloc(((size_t)len + 6) * sizeof(wchar_t));
+    if (!bak_exe) return;
+    memcpy(bak_exe, cur_exe, (size_t)len * sizeof(wchar_t));
+    wcscpy(bak_exe + len, L".old");
+
+    DWORD attrs = GetFileAttributesW(bak_exe);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        SetFileAttributesW(bak_exe, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(bak_exe);
+    }
+    free(bak_exe);
+}
+
+int32_t ytm_os_apply_update_and_relaunch(const uint8_t *staged_exe_path, size_t path_len) {
+    if (!staged_exe_path || path_len == 0) return 0;
+
+    wchar_t *staged_w = utf8_to_wide_alloc(staged_exe_path, path_len);
+    if (!staged_w || staged_w[0] == L'\0') {
+        free(staged_w);
+        return 0;
+    }
+
+    // Verify staged executable exists and starts with 'MZ'
+    HANDLE hCheck = CreateFileW(staged_w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hCheck == INVALID_HANDLE_VALUE) {
+        free(staged_w);
+        return 0;
+    }
+    uint8_t mz[2] = {0, 0};
+    DWORD got = 0;
+    BOOL read_ok = ReadFile(hCheck, mz, 2, &got, NULL);
+    CloseHandle(hCheck);
+    if (!read_ok || got != 2 || mz[0] != 'M' || mz[1] != 'Z') {
+        free(staged_w);
+        return 0;
+    }
+
+    wchar_t cur_exe[32768];
+    DWORD cur_len = GetModuleFileNameW(NULL, cur_exe, 32760);
+    if (cur_len == 0 || cur_len >= 32750) {
+        free(staged_w);
+        return 0;
+    }
+
+    wchar_t *bak_exe = (wchar_t *)malloc(((size_t)cur_len + 6) * sizeof(wchar_t));
+    if (!bak_exe) {
+        free(staged_w);
+        return 0;
+    }
+    memcpy(bak_exe, cur_exe, (size_t)cur_len * sizeof(wchar_t));
+    wcscpy(bak_exe + cur_len, L".old");
+
+    // Remove any stale backup from an older update
+    DeleteFileW(bak_exe);
+
+    // Windows allows renaming the running executable in place
+    if (!MoveFileExW(cur_exe, bak_exe, MOVEFILE_REPLACE_EXISTING)) {
+        free(bak_exe);
+        free(staged_w);
+        return 0;
+    }
+
+    // Move or cross-volume copy the verified new executable into place
+    if (!MoveFileExW(staged_w, cur_exe, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)) {
+        // Atomic rollback on failure
+        MoveFileExW(bak_exe, cur_exe, MOVEFILE_REPLACE_EXISTING);
+        free(bak_exe);
+        free(staged_w);
+        return 0;
+    }
+
+    free(bak_exe);
+    free(staged_w);
+
+    // Release our single-instance mutex BEFORE launching the updated binary
+    ytm_os_single_instance_release();
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+
+    if (!CreateProcessW(cur_exe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+// ============================================================================
 // Thread-Safe Tray Tooltip & SMTC Update Triggers
 // ============================================================================
 void ytm_os_tray_set_tooltip(const uint8_t *tip, size_t tip_len) {

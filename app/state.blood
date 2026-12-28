@@ -45,6 +45,11 @@ pub enum Msg {
     SignOut
     ToggleMinimizeToTray
     ToggleAudioFade
+    ToggleCheckForUpdates
+    AcceptUpdate
+    DismissUpdateModal
+    SkipUpdateVersion
+    DisableUpdateChecks
     DownloadCurrentCollection
     CancelActiveDownload
     DeleteDownloadedPlaylist { playlist_id: str }
@@ -66,6 +71,11 @@ pub struct AppState {
     pub auth_busy: bool
     pub auth_error: Option<str>
     pub cookie_input_text: str
+
+    pub available_update: Option<ytm_core.UpdateReleaseInfo>
+    pub show_update_modal: bool
+    pub update_busy: bool
+    pub update_error: Option<str>
 
     pub page: ytm_core.NavPage
     pub active_collection_id: str
@@ -153,7 +163,7 @@ pub fn AppState.new(
 ) -> AppState {
     let rng: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
     AppState {
-        config: cfg,
+        config: cfg.clone(),
         config_dirty: false,
         session: move session,
         account_info: .None,
@@ -161,6 +171,11 @@ pub fn AppState.new(
         auth_busy: false,
         auth_error: .None,
         cookie_input_text: "",
+
+        available_update: .None,
+        show_update_modal: false,
+        update_busy: false,
+        update_error: .None,
 
         page: .Home,
         active_collection_id: "",
@@ -520,6 +535,7 @@ priv fn prefetch_active_page_art(mut s: AppState, art_req: std.sync.Channel<ArtR
 pub fn AppState.bootstrap(
     mut s: AppState,
     api_req: std.sync.Channel<WorkReq>,
+    allow_update_check: bool,
 ) {
     s.loading_page = true
     s.main_rev += 1u64
@@ -528,6 +544,9 @@ pub fn AppState.bootstrap(
         let _ = api_req.send(.FetchAccountInfo)
     }
     let _ = api_req.send(.CleanupStaleAuth)
+    if allow_update_check && s.config.check_for_updates {
+        let _ = api_req.send(.CheckForUpdates)
+    }
 }
 
 priv fn start_load_home(mut s: AppState, api_req: std.sync.Channel<WorkReq>) {
@@ -1227,6 +1246,39 @@ priv fn handle_work_resp(
             s.main_rev += 1u64
             true
         }
+        .UpdateAvailable { release } => {
+            if !s.config.check_for_updates {
+                return false
+            }
+            if !s.config.skipped_update_version.is_empty()
+                && s.config.skipped_update_version == release.version
+            {
+                return false
+            }
+            s.available_update = .Some(move release)
+            s.show_update_modal = true
+            s.update_busy = false
+            s.update_error = .None
+            true
+        }
+        .UpdateInstallResult { ok, staged_path, error } => {
+            if ok {
+                save_config_now(mut s)
+                ytm_native.audio_stop()
+                ytm_native.os_allow_quit(true)
+                if ytm_native.os_apply_update_and_relaunch(staged_path) {
+                    s.quit_requested = true
+                    return true
+                }
+                ytm_native.os_allow_quit(false)
+                s.update_busy = false
+                s.update_error = .Some("Could not replace heartbeat.exe. Try moving it to a writable folder.")
+                return true
+            }
+            s.update_busy = false
+            s.update_error = .Some(move error)
+            true
+        }
     }
 }
 
@@ -1893,6 +1945,54 @@ pub fn AppState.handle(
             s.sidebar_rev += 1u64
             ytm_native.audio_set_fade(s.config.audio_fade)
             save_config_now(mut s)
+        }
+        .ToggleCheckForUpdates => {
+            s.config.check_for_updates = !s.config.check_for_updates
+            if s.config.check_for_updates {
+                s.config.skipped_update_version = ""
+                let _ = api_req.send(.CheckForUpdates)
+            } else {
+                s.show_update_modal = false
+                s.available_update = .None
+            }
+            s.sidebar_rev += 1u64
+            save_config_now(mut s)
+        }
+        .AcceptUpdate => {
+            if !s.update_busy {
+                if s.available_update is .Some(rel) {
+                    s.update_busy = true
+                    s.update_error = .None
+                    let _ = api_req.send(.DownloadUpdate { release: rel.clone() })
+                }
+            }
+        }
+        .DismissUpdateModal => {
+            if !s.update_busy {
+                s.show_update_modal = false
+                s.update_error = .None
+            }
+        }
+        .SkipUpdateVersion => {
+            if !s.update_busy {
+                if s.available_update is .Some(rel) {
+                    s.config.skipped_update_version = rel.version.clone()
+                }
+                s.show_update_modal = false
+                s.available_update = .None
+                s.update_error = .None
+                save_config_now(mut s)
+            }
+        }
+        .DisableUpdateChecks => {
+            if !s.update_busy {
+                s.config.check_for_updates = false
+                s.show_update_modal = false
+                s.available_update = .None
+                s.update_error = .None
+                s.sidebar_rev += 1u64
+                save_config_now(mut s)
+            }
         }
         .DownloadCurrentCollection => {
             if active_collection_for_page(s) is .Some(col) && !col.tracks.is_empty() {

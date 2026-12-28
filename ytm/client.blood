@@ -650,3 +650,19 @@ pub fn YtmClient.resolve_audio_stream(
     let joined: str = std.text.join(errs, "; ")
     .Err("Failed to resolve audio stream for $video_id ($joined)")
 }
+
+/// Checks GitHub Releases for a newer published version of Heartbeat.
+pub fn check_latest_release() -> Option<ytm_core.UpdateReleaseInfo> needs { ytm_native.YtmSys } {
+    let headers: str = "Accept: application/vnd.github+json\r\nUser-Agent: Heartbeat/${ytm_core.APP_VERSION}\r\n"
+    let resp: ytm_native.HttpResponse = ytm_native.http_send_text(
+        "GET",
+        ytm_core.GITHUB_LATEST_RELEASE_API,
+        headers,
+        "",
+    )
+    if resp.status < 200 || resp.status >= 300 || resp.body.is_empty() {
+        return .None
+    }
+    let json: str = decode_response_utf8(resp.body)
+    ytm_core.parse_github_latest_release(json)
+}

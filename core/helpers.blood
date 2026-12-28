@@ -679,3 +679,87 @@ pub fn json_quote(s: str) -> str {
     let esc: str = json_escape(s)
     "\"$esc\""
 }
+
+/// Strict HTTPS allowlist for GitHub Release update binaries.
+pub fn is_trusted_update_url(url: str) -> bool {
+    let .Some(host) = extract_https_host(url) else {
+        return false
+    }
+    if host == "github.com" {
+        return url.starts_with("https://github.com/reyjakai/heartbeat/releases/")
+    }
+    host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+}
+
+/// Strips a leading `v`/`V` and outer whitespace from a release tag (e.g. `"v0.3.0"` -> `"0.3.0"`).
+pub fn normalize_semver(raw: str) -> str {
+    let trimmed: str = trim_outer_ws_crlf(raw)
+    if trimmed.len() >= 2u64 && (trimmed.byte(0u64) == 'v' || trimmed.byte(0u64) == 'V') {
+        let rest: view str = trimmed[1u64..trimmed.len()]
+        return rest.to_owned()
+    }
+    move trimmed
+}
+
+/// Parses `"X.Y.Z"` (or `"vX.Y.Z-suffix"`) into `(major, minor, patch)`.
+pub fn parse_semver_triple(raw: str) -> Option<(u64, u64, u64)> {
+    let norm: str = normalize_semver(raw)
+    if norm.is_empty() {
+        return .None
+    }
+    // Strip optional pre-release or build metadata (-beta / +meta)
+    let core_end: u64 = norm.len()
+    for i in 0u64..norm.len() {
+        let b: u8 = norm.byte(i)
+        if b == '-' || b == '+' {
+            core_end = i
+            break
+        }
+    }
+    let core_str: view str = norm[0u64..core_end]
+    let parts: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    for i in 0u64..core_str.len() {
+        if core_str.byte(i) == '.' {
+            let seg: view str = core_str[start..i]
+            parts.push(seg.to_owned())
+            start = i + 1u64
+        }
+    }
+    let last_seg: view str = core_str[start..core_str.len()]
+    parts.push(last_seg.to_owned())
+    if parts.len() < 2u64 || parts.len() > 3u64 {
+        return .None
+    }
+    let maj: u64 = try { std.num.parse_u64(parts[0u64])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let min: u64 = try { std.num.parse_u64(parts[1u64])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let pat: u64 = if parts.len() == 3u64 {
+        try { std.num.parse_u64(parts[2u64])? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+    } else {
+        0u64
+    }
+    .Some((maj, min, pat))
+}
+
+/// Returns `true` strictly when `candidate` is a newer SemVer than `current`.
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    let .Some((c_maj, c_min, c_pat)) = parse_semver_triple(current) else {
+        return false
+    }
+    let .Some((n_maj, n_min, n_pat)) = parse_semver_triple(candidate) else {
+        return false
+    }
+    if n_maj != c_maj { return n_maj > c_maj }
+    if n_min != c_min { return n_min > c_min }
+    n_pat > c_pat
+}
