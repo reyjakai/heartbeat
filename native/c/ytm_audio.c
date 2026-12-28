@@ -5272,8 +5272,8 @@ static AudioCmd *decode_track_webm_opus(
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
 
     size_t prebuffer_samples = cs->is_local_file
-        ? (((size_t)out_sr * 2u) / 25u)     // 40ms instant local start
-        : (((size_t)out_sr * 2u) / 4u);     // 250ms network prebuffer
+        ? (((size_t)out_sr * 2u) / 5u)          // 200ms local prebuffer (> 100ms WASAPI buffer)
+        : (((size_t)out_sr * 2u * 3u) / 10u);   // 300ms network prebuffer
     size_t rebuffer_samples = ((size_t)out_sr * 2u * 5u) / 4u; // 1.25s mid-track rebuffer hysteresis
     int started_output = 0;
     int need_anchor_ts = 0;
@@ -5312,6 +5312,11 @@ static AudioCmd *decode_track_webm_opus(
         int pr = webm_next_packet(dm, &pkt, &pkt_len, &pts_ms, &pts_100ns);
         int is_eof = (pr == 0);
         if (pr < 0) {
+            if (!track_cancel_is_set(cancel_ref)) {
+                audio_set_error(cs->has_failed && cs->failed_err[0] ? cs->failed_err : "WebM stream read error");
+                audio_set_buffering(0);
+                __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
+            }
             break;
         }
 
@@ -5596,8 +5601,8 @@ static AudioCmd *decode_track_fmp4_aac(
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
 
     size_t prebuffer_samples = cs->is_local_file
-        ? (((size_t)out_sr * 2u) / 25u)
-        : (((size_t)out_sr * 2u) / 4u);
+        ? (((size_t)out_sr * 2u) / 5u)
+        : (((size_t)out_sr * 2u * 3u) / 10u);
     size_t rebuffer_samples = ((size_t)out_sr * 2u * 5u) / 4u;
     int started_output = 0;
 
@@ -5632,6 +5637,11 @@ static AudioCmd *decode_track_fmp4_aac(
         int sr_res = fmp4_next_sample(dm, &smp);
         int is_eof = (sr_res == 0);
         if (sr_res < 0) {
+            if (!track_cancel_is_set(cancel_ref)) {
+                audio_set_error(cs->has_failed && cs->failed_err[0] ? cs->failed_err : "fMP4 stream read error");
+                audio_set_buffering(0);
+                __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
+            }
             break;
         }
 
@@ -5647,6 +5657,11 @@ static AudioCmd *decode_track_fmp4_aac(
                 frame_cap = nc;
             }
             if (!chunked_stream_read_exact(cs, smp.offset, frame_buf, smp.size)) {
+                if (!track_cancel_is_set(cancel_ref)) {
+                    audio_set_error(cs->has_failed && cs->failed_err[0] ? cs->failed_err : "AAC audio chunk read error");
+                    audio_set_buffering(0);
+                    __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
+                }
                 break;
             }
             LONGLONG ts_100ns = (LONGLONG)((smp.pts * 10000000ULL) / (dm->mdhd_timescale ? dm->mdhd_timescale : 44100ULL));
@@ -6098,8 +6113,8 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
 
     size_t prebuffer_samples = cs->is_local_file
-        ? (((size_t)out_sr * 2u) / 25u)
-        : (((size_t)out_sr * 2u) / 4u);
+        ? (((size_t)out_sr * 2u) / 5u)
+        : (((size_t)out_sr * 2u * 3u) / 10u);
     size_t rebuffer_samples = ((size_t)out_sr * 2u * 5u) / 4u;
     int started_output = 0;
     int need_anchor_ts = 0;

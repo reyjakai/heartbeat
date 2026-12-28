@@ -1,6 +1,6 @@
 namespace ytm_core;
 
-pub const APP_VERSION: str = "0.3.0";
+pub const APP_VERSION: str = "0.3.1";
 pub const GITHUB_LATEST_RELEASE_API: str = "https://api.github.com/repos/reyjakai/heartbeat/releases/latest";
 
 @derive(Copy, Eq, std.Json)

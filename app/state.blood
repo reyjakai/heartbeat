@@ -685,6 +685,11 @@ priv fn play_queue_at(
     s.lyrics_browse_id = .None
     s.lyrics_loading = true
     s.status_banner = .None
+    s.codec_label = ""
+    s.last_audio_error = ""
+    s.buffered_ratio = 0.0f32
+    s.last_ui_sec = std.u64.MAX
+    s.last_ui_buf_bucket = 999u32
     s.is_buffering = true
     s.position_secs = 0.0
     s.duration_secs = if track.duration_secs is .Some(d) { d.to_f64() } else { 0.0 }
@@ -1500,8 +1505,11 @@ pub fn AppState.poll_background(
             ui_dirty = true
         }
         let err: str = ytm_native.audio_last_error()
-        if !err.is_empty() && err != s.last_audio_error {
+        if err.is_empty() {
+            s.last_audio_error = ""
+        } else if err != s.last_audio_error {
             s.last_audio_error = err.clone()
+            s.stopped_needs_reload = true
             s.status_banner = .Some(move err)
             s.main_rev += 1u64
             ui_dirty = true
