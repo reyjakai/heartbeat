@@ -1244,11 +1244,130 @@ static HWND find_main_app_window(const wchar_t *wtitle) {
     return ctx.found;
 }
 
+typedef struct {
+    int     valid;
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+    int32_t maximized;
+    int32_t fullscreen;
+} YtmWindowPlacement;
+
+static SRWLOCK            g_placement_lock = SRWLOCK_INIT;
+static YtmWindowPlacement g_win_placement = {0};
+static int                g_has_norm_rect = 0;
+static RECT               g_norm_rect = {0};
+static volatile LONG      g_restoring_placement = 0;
+
+static void compute_fallback_norm_rect_on_monitor(HMONITOR mon, int32_t pref_w, int32_t pref_h, RECT *out_rc) {
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        out_rc->left = 100;
+        out_rc->top = 100;
+        out_rc->right = 100 + (pref_w >= 640 ? pref_w : 1280);
+        out_rc->bottom = 100 + (pref_h >= 480 ? pref_h : 820);
+        return;
+    }
+
+    int32_t work_w = (int32_t)(mi.rcWork.right - mi.rcWork.left);
+    int32_t work_h = (int32_t)(mi.rcWork.bottom - mi.rcWork.top);
+    int32_t w = (pref_w >= 640) ? pref_w : 1280;
+    int32_t h = (pref_h >= 480) ? pref_h : 820;
+    if (work_w > 0 && w > work_w) w = work_w;
+    if (work_h > 0 && h > work_h) h = work_h;
+
+    int32_t x = (int32_t)mi.rcWork.left + ((work_w - w) / 2);
+    int32_t y = (int32_t)mi.rcWork.top + ((work_h - h) / 2);
+    out_rc->left = x;
+    out_rc->top = y;
+    out_rc->right = x + w;
+    out_rc->bottom = y + h;
+}
+
+static void capture_window_placement(HWND hwnd) {
+    if (hwnd == NULL || !IsWindow(hwnd)) return;
+    if (InterlockedCompareExchange(&g_restoring_placement, 0, 0) != 0) return;
+    if (!IsWindowVisible(hwnd)) return;
+
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    int is_fs = ((style & (LONG_PTR)WS_OVERLAPPEDWINDOW) == 0) ? 1 : 0;
+    int is_min = IsIconic(hwnd) ? 1 : 0;
+    int is_max = (!is_fs && !is_min && IsZoomed(hwnd)) ? 1 : 0;
+
+    if (is_min) {
+        // Never overwrite valid placement with minimized (-32000, -32000) coordinates.
+        AcquireSRWLockExclusive(&g_placement_lock);
+        if (g_win_placement.valid && !g_win_placement.fullscreen) {
+            WINDOWPLACEMENT wp;
+            memset(&wp, 0, sizeof(wp));
+            wp.length = sizeof(wp);
+            if (GetWindowPlacement(hwnd, &wp)) {
+                g_win_placement.maximized = ((wp.flags & WPF_RESTORETOMAXIMIZED) != 0u) ? 1 : 0;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_placement_lock);
+        return;
+    }
+
+    if (!is_fs && !is_max) {
+        RECT rc;
+        if (!GetWindowRect(hwnd, &rc)) return;
+        int32_t w = (int32_t)(rc.right - rc.left);
+        int32_t h = (int32_t)(rc.bottom - rc.top);
+        if (w < 200 || h < 150) return;
+
+        AcquireSRWLockExclusive(&g_placement_lock);
+        g_norm_rect = rc;
+        g_has_norm_rect = 1;
+        g_win_placement.valid = 1;
+        g_win_placement.x = (int32_t)rc.left;
+        g_win_placement.y = (int32_t)rc.top;
+        g_win_placement.w = w;
+        g_win_placement.h = h;
+        g_win_placement.maximized = 0;
+        g_win_placement.fullscreen = 0;
+        ReleaseSRWLockExclusive(&g_placement_lock);
+        return;
+    }
+
+    HMONITOR cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+    AcquireSRWLockExclusive(&g_placement_lock);
+    RECT base_rc;
+    if (g_has_norm_rect && MonitorFromRect(&g_norm_rect, MONITOR_DEFAULTTONEAREST) == cur_mon) {
+        base_rc = g_norm_rect;
+    } else {
+        int32_t pref_w = g_has_norm_rect ? (int32_t)(g_norm_rect.right - g_norm_rect.left) : 1280;
+        int32_t pref_h = g_has_norm_rect ? (int32_t)(g_norm_rect.bottom - g_norm_rect.top) : 820;
+        compute_fallback_norm_rect_on_monitor(cur_mon, pref_w, pref_h, &base_rc);
+        g_norm_rect = base_rc;
+        g_has_norm_rect = 1;
+    }
+
+    g_win_placement.valid = 1;
+    g_win_placement.x = (int32_t)base_rc.left;
+    g_win_placement.y = (int32_t)base_rc.top;
+    g_win_placement.w = (int32_t)(base_rc.right - base_rc.left);
+    g_win_placement.h = (int32_t)(base_rc.bottom - base_rc.top);
+    if (is_fs) {
+        // Keep prior maximized state so exiting F11 after restart returns to the same mode.
+        g_win_placement.fullscreen = 1;
+    } else {
+        g_win_placement.maximized = 1;
+        g_win_placement.fullscreen = 0;
+    }
+    ReleaseSRWLockExclusive(&g_placement_lock);
+}
+
 static LRESULT CALLBACK main_wnd_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC orig = g_orig_wndproc;
 
     switch (msg) {
         case WM_CLOSE: {
+            capture_window_placement(hwnd);
             LONG allow_quit = InterlockedCompareExchange(&g_allow_quit, 0, 0);
             if (!allow_quit) {
                 LONG min_to_tray = InterlockedCompareExchange(&g_minimize_to_tray, 0, 0);
@@ -1260,6 +1379,17 @@ static LRESULT CALLBACK main_wnd_subclass_proc(HWND hwnd, UINT msg, WPARAM wPara
                 return 0;
             }
             break;
+        }
+
+        case WM_MOVE:
+        case WM_SIZE:
+        case WM_EXITSIZEMOVE:
+        case WM_STYLECHANGED: {
+            LRESULT res = (orig != NULL)
+                ? CallWindowProcW(orig, hwnd, msg, wParam, lParam)
+                : DefWindowProcW(hwnd, msg, wParam, lParam);
+            capture_window_placement(hwnd);
+            return res;
         }
 
         case WM_YTM_UI_WAKE:
@@ -1405,6 +1535,7 @@ void ytm_os_show_window(void) {
 void ytm_os_hide_window(void) {
     HWND hwnd = load_main_hwnd();
     if (hwnd != NULL && IsWindow(hwnd)) {
+        capture_window_placement(hwnd);
         ShowWindow(hwnd, SW_HIDE);
     }
 }
@@ -1413,6 +1544,96 @@ int32_t ytm_os_is_window_visible(void) {
     HWND hwnd = load_main_hwnd();
     if (hwnd == NULL || !IsWindow(hwnd)) return 0;
     return IsWindowVisible(hwnd) ? 1 : 0;
+}
+
+int32_t ytm_os_get_window_placement(int32_t *out_vals, size_t len) {
+    if (out_vals == NULL || len < 6) return 0;
+
+    HWND hwnd = load_main_hwnd();
+    if (hwnd != NULL && IsWindow(hwnd)) {
+        capture_window_placement(hwnd);
+    }
+
+    int valid = 0;
+    AcquireSRWLockShared(&g_placement_lock);
+    if (g_win_placement.valid) {
+        valid = 1;
+        out_vals[0] = g_win_placement.x;
+        out_vals[1] = g_win_placement.y;
+        out_vals[2] = g_win_placement.w;
+        out_vals[3] = g_win_placement.h;
+        out_vals[4] = g_win_placement.maximized;
+        out_vals[5] = g_win_placement.fullscreen;
+    }
+    ReleaseSRWLockShared(&g_placement_lock);
+    return valid;
+}
+
+void ytm_os_restore_window_placement(int32_t x, int32_t y, int32_t w, int32_t h) {
+    HWND hwnd = load_main_hwnd();
+    if (hwnd == NULL || !IsWindow(hwnd)) return;
+
+    if (w < 640) w = 1280;
+    if (h < 480) h = 820;
+
+    RECT target;
+    target.left = x;
+    target.top = y;
+    target.right = x + w;
+    target.bottom = y + h;
+
+    HMONITOR mon = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        const int32_t frame_margin = 16;
+        int32_t work_l = (int32_t)mi.rcWork.left;
+        int32_t work_t = (int32_t)mi.rcWork.top;
+        int32_t work_r = (int32_t)mi.rcWork.right;
+        int32_t work_b = (int32_t)mi.rcWork.bottom;
+        int32_t work_w = work_r - work_l;
+        int32_t work_h = work_b - work_t;
+
+        if (work_w > 0 && w > work_w + frame_margin * 2) w = work_w;
+        if (work_h > 0 && h > work_h + frame_margin * 2) h = work_h;
+
+        if (x + w > work_r + frame_margin) x = work_r - w;
+        if (x < work_l - frame_margin) x = work_l;
+        if (y + h > work_b + frame_margin) y = work_b - h;
+        if (y < work_t - frame_margin) y = work_t;
+        if (y > work_b - 80) y = work_t;
+    }
+
+    RECT clamped;
+    clamped.left = x;
+    clamped.top = y;
+    clamped.right = x + w;
+    clamped.bottom = y + h;
+
+    AcquireSRWLockExclusive(&g_placement_lock);
+    g_norm_rect = clamped;
+    g_has_norm_rect = 1;
+    g_win_placement.valid = 1;
+    g_win_placement.x = x;
+    g_win_placement.y = y;
+    g_win_placement.w = w;
+    g_win_placement.h = h;
+    ReleaseSRWLockExclusive(&g_placement_lock);
+
+    InterlockedExchange(&g_restoring_placement, 1);
+    // First move switches to target monitor (triggering WM_DPICHANGED if DPI differs);
+    // second SetWindowPos locks in the exact physical coordinates at that monitor's DPI.
+    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    InterlockedExchange(&g_restoring_placement, 0);
+}
+
+void ytm_os_maximize_window(void) {
+    HWND hwnd = load_main_hwnd();
+    if (hwnd == NULL || !IsWindow(hwnd)) return;
+    ShowWindow(hwnd, SW_MAXIMIZE);
+    capture_window_placement(hwnd);
 }
 
 // ============================================================================

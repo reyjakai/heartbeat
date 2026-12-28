@@ -797,3 +797,66 @@ test "AuthSession.from_cookie_header handles DevTools formatting and rejects int
     assert AuthSession.from_cookie_header("SAPISID=abc\u{0000}").is_err()
 }
 
+test "AppConfig decodes legacy config.json and round-trips multi-monitor placement" {
+    let legacy_json: str = r#"{
+        "volume": 0.42,
+        "muted": true,
+        "shuffle": true,
+        "repeat": "All",
+        "minimize_to_tray": false,
+        "autoplay_radio": true
+    }"#
+    let legacy_opt: Option<AppConfig> = try {
+        .Some(std.json.decode<AppConfig>(legacy_json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(legacy) = legacy_opt else {
+        assert false
+        return
+    }
+    assert legacy.muted
+    assert legacy.shuffle
+    assert legacy.repeat == .All
+    assert !legacy.minimize_to_tray
+    assert !legacy.window_has_placement
+    assert legacy.window_w == 1280
+    assert legacy.window_h == 820
+    assert !legacy.window_maximized
+    assert !legacy.window_fullscreen
+
+    let saved: AppConfig = AppConfig {
+        volume: 0.65,
+        muted: false,
+        shuffle: false,
+        repeat: .One,
+        minimize_to_tray: true,
+        autoplay_radio: true,
+        window_has_placement: true,
+        window_x: -1850,
+        window_y: 120,
+        window_w: 1440,
+        window_h: 900,
+        window_maximized: true,
+        window_fullscreen: true,
+    }
+    let encoded: str = std.json.encode<AppConfig>(saved)
+    let roundtrip_opt: Option<AppConfig> = try {
+        .Some(std.json.decode<AppConfig>(encoded)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(rt) = roundtrip_opt else {
+        assert false
+        return
+    }
+    assert rt.window_has_placement
+    assert rt.window_x == -1850
+    assert rt.window_y == 120
+    assert rt.window_w == 1440
+    assert rt.window_h == 900
+    assert rt.window_maximized
+    assert rt.window_fullscreen
+}
+
+

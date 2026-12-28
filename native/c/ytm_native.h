@@ -124,6 +124,9 @@ void     ytm_os_allow_quit(int32_t allow);
 void     ytm_os_show_window(void);
 void     ytm_os_hide_window(void);
 int32_t  ytm_os_is_window_visible(void);
+int32_t  ytm_os_get_window_placement(int32_t *out_vals, size_t len);
+void     ytm_os_restore_window_placement(int32_t x, int32_t y, int32_t w, int32_t h);
+void     ytm_os_maximize_window(void);
 void     ytm_os_tray_set_tooltip(const uint8_t *tip, size_t tip_len);
 void     ytm_os_smtc_update_metadata(
     const uint8_t *title, size_t title_len,

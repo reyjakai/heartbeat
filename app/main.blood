@@ -95,6 +95,9 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
         // Runs BEFORE r.close() so HWND unsubclass & audio_stop happen cleanly while window exists
         defer {
             store_art_gen(art_gen, ART_GEN_SHUTDOWN)
+            if !is_smoke {
+                let _ = sync_window_placement(mut state)
+            }
             if state.config_dirty {
                 ytm_client.save_config(state.config)
                 state.config_dirty = false
@@ -106,6 +109,7 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
         }
 
         let opened: bool = false
+        let main_slot_idx: Option<u64> = .None
         let clean: bool = true
         let smoke_ready_draws: u64 = 0u64
         defer {
@@ -162,6 +166,17 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                 if !is_smoke && !state.os_attached {
                     state.os_attached = ytm_native.os_attach_window(APP_WINDOW_TITLE)
                     ytm_native.os_set_minimize_to_tray(state.config.minimize_to_tray)
+                    if state.os_attached && state.config.window_has_placement {
+                        ytm_native.os_restore_window_placement(
+                            state.config.window_x,
+                            state.config.window_y,
+                            state.config.window_w,
+                            state.config.window_h,
+                        )
+                        if state.config.window_maximized || state.config.window_fullscreen {
+                            state.window_restore_pending = true
+                        }
+                    }
                 }
             }
 
@@ -209,7 +224,27 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                             state.viewport_h = lw.session.scene.slab.v.vh
                             draw_app(state, mut lw.session.scene.draft)
                         }
+                        main_slot_idx = .Some(slot)
                         pump = r.after_draw()
+
+                        // Apply saved maximized / F11 fullscreen once the window is revealed on its saved monitor
+                        if state.window_restore_pending && ytm_native.os_is_window_visible() {
+                            state.window_restore_pending = false
+                            if state.config.window_maximized {
+                                ytm_native.os_maximize_window()
+                            }
+                            if state.config.window_fullscreen {
+                                let fs_lease = r.take_slot(slot)
+                                if move fs_lease is .Some(lw) {
+                                    defer r.restore_slot(slot, move lw)
+                                    let host_h: u64 = lw.sh.host_handle()
+                                    if host_h != 0u64 {
+                                        let _ = ui.WindowHost.toggle_fullscreen(host_h)
+                                    }
+                                }
+                            }
+                            r.invalidate(ui.app.MAIN)
+                        }
 
                         // Smoke screenshot verification: capture after Home + artworks render
                         if smoke_screenshot_path is .Some(shot_path) {
@@ -255,6 +290,25 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                     .ShellChange { .. } => {
                         pump = .Done
                     }
+                }
+            }
+            if state.window_restore_pending && ytm_native.os_is_window_visible() {
+                if main_slot_idx is .Some(mslot) {
+                    state.window_restore_pending = false
+                    if state.config.window_maximized {
+                        ytm_native.os_maximize_window()
+                    }
+                    if state.config.window_fullscreen {
+                        let fs_lease = r.take_slot(mslot)
+                        if move fs_lease is .Some(lw) {
+                            defer r.restore_slot(mslot, move lw)
+                            let host_h: u64 = lw.sh.host_handle()
+                            if host_h != 0u64 {
+                                let _ = ui.WindowHost.toggle_fullscreen(host_h)
+                            }
+                        }
+                    }
+                    r.invalidate(ui.app.MAIN)
                 }
             }
             clean = true

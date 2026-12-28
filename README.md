@@ -4,6 +4,15 @@ A fast, lightweight, native Windows desktop client for **YouTube Music**, built 
 
 Zero Electron, zero persistent browser processes while listening — the ephemeral Edge WebView2 sign-in window captures your session, encrypts it with Windows DPAPI, and deletes its temporary profile immediately on exit.
 
+## Download (Windows x64)
+
+Grab the standalone prebuilt executable — no installer or extra DLLs required:
+
+- **[Download `heartbeat.exe` (Latest Release)](https://github.com/reyjakai/heartbeat/releases/latest/download/heartbeat.exe)**
+- Or browse all builds on **[GitHub Releases](https://github.com/reyjakai/heartbeat/releases)**
+
+Requires Windows 10/11 (x64) with Direct3D 12 and the built-in Microsoft Edge WebView2 Runtime (only used ephemerally during Google Sign-In).
+
 ## Highlights & Benchmark (Blood vs Rust)
 
 Measured side-by-side on Windows 11 (`QueryProcessCycleTime` in `Mcyc/s`, 3-run medians, live YouTube Music Opus playback) against an equivalent native Rust desktop client:
@@ -32,7 +41,7 @@ Heartbeat is organized as a 4-member Blood workspace (`workspace.blood`):
   - Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) encrypted session storage
   - Embedded QuickJS runtime (lazy-initialized on first ciphered playback) with memory, stack, and execution-time limits for YouTube `sig`/`n` deciphering
   - Chunked HTTP/2 + zero-COM EBML/WebM demuxer feeding `MSOpusDecoder` MFT directly (lazy MF fallback for DASH fMP4 AAC) + auto-pausing WASAPI streaming engine with gapless prefetch & lock-free telemetry
-  - Single-instance mutex, event-driven `WM_APP + 1` UI wake, System Tray icon/menu, Global Hotkeys, and Windows System Media Transport Controls (SMTC)
+  - Single-instance mutex, multi-monitor window position/size & maximized/fullscreen (`F11`) persistence, event-driven `WM_APP + 1` UI wake, System Tray icon/menu, Global Hotkeys, and Windows System Media Transport Controls (SMTC)
   - Ephemeral WebView2 Google Sign-In subprocess (`--auth-window`)
 - **`ytm/` (`ytm_client`)** — Pure Blood InnerTube API client (all 11 endpoints, 4-tier audio resolver, bounded 20-minute stream cache), DPAPI session storage (`%LOCALAPPDATA%\heartbeat\`, with automatic one-time import from previous `ytm-blood` / `ytm-rs` sessions), and SHA-1 disk-cached artwork fetcher.
 - **`app/` (`ytm_app`)** — Event-driven Native Direct3D 12 + DirectWrite UI (`Obsidian & Crimson` theme, `col_rev`/`row_rev` subtree memoization, zero-timer idle/tray loop, bounded GPU LRU texture cache, dedicated Play / Browse / 3× Parallel Art / Auth background workers, Queue & Lyrics drawer, interactive seek & volume controls).
@@ -51,6 +60,7 @@ Heartbeat is organized as a 4-member Blood workspace (`workspace.blood`):
 | In-App | `Left` / `Right` | Seek -5s / +5s (`Shift` for Prev / Next) |
 | In-App | `Up` / `Down` | Volume +5% / -5% (or mouse wheel over volume bar) |
 | In-App | `M` / `Q` / `L` | Mute / Toggle Queue & Lyrics / Like Track |
+| In-App | `F11` | Toggle Borderless Fullscreen (remembered across launches) |
 | In-App | `Escape` | Blur search or close Sign-In modal |
 | In-App | `Ctrl + Q` | Quit completely (bypasses Close-to-Tray) |
 

@@ -121,6 +121,7 @@ pub struct AppState {
     pub last_ui_pos_secs: f64
     pub last_window_visible: bool
     pub os_attached: bool
+    pub window_restore_pending: bool
     pub tick_count: u64
     pub rng_state: u64
     pub page_art_gen: u64
@@ -204,6 +205,7 @@ pub fn AppState.new(
         last_ui_pos_secs: -1.0,
         last_window_visible: true,
         os_attached: false,
+        window_restore_pending: false,
         tick_count: 0u64,
         rng_state: rng,
         page_art_gen: 1u64,
@@ -265,7 +267,35 @@ priv fn next_rand_u64(mut s: AppState) -> u64 {
     s.rng_state
 }
 
+pub fn sync_window_placement(mut s: AppState) -> bool needs { ytm_native.YtmSys } {
+    if !s.os_attached || s.window_restore_pending {
+        return false
+    }
+    let .Some(wp) = ytm_native.os_get_window_placement() else {
+        return false
+    }
+    let changed: bool = !s.config.window_has_placement
+        || s.config.window_x != wp.x
+        || s.config.window_y != wp.y
+        || s.config.window_w != wp.w
+        || s.config.window_h != wp.h
+        || s.config.window_maximized != wp.maximized
+        || s.config.window_fullscreen != wp.fullscreen
+    if changed {
+        s.config.window_has_placement = true
+        s.config.window_x = wp.x
+        s.config.window_y = wp.y
+        s.config.window_w = wp.w
+        s.config.window_h = wp.h
+        s.config.window_maximized = wp.maximized
+        s.config.window_fullscreen = wp.fullscreen
+        s.config_dirty = true
+    }
+    changed
+}
+
 priv fn save_config_now(mut s: AppState) needs { ytm_native.YtmSys, std.sys.Fs } {
+    let _ = sync_window_placement(mut s)
     ytm_client.save_config(s.config)
     s.config_dirty = false
 }
@@ -1171,12 +1201,16 @@ priv fn handle_os_command(
             if ytm_native.os_is_window_visible() {
                 ytm_native.os_hide_window()
                 s.last_window_visible = false
+                if sync_window_placement(mut s) {
+                    save_config_now(mut s)
+                }
             } else {
                 ytm_native.os_show_window()
                 s.last_window_visible = true
             }
         }
         .Quit => {
+            let _ = sync_window_placement(mut s)
             s.quit_requested = true
             ytm_native.os_allow_quit(true)
             if s.config_dirty {
@@ -1251,6 +1285,9 @@ pub fn AppState.poll_background(
     let was_visible: bool = s.last_window_visible
     let visible_now: bool = if s.os_attached { ytm_native.os_is_window_visible() } else { true }
     s.last_window_visible = visible_now
+    if was_visible && !visible_now && sync_window_placement(mut s) {
+        save_config_now(mut s)
+    }
     if visible_now && (!was_visible || s.art.has_pending_uploads()) {
         ui_dirty = true
     }
@@ -1716,6 +1753,9 @@ pub fn AppState.handle(
         .HideToTray => {
             ytm_native.os_hide_window()
             s.last_window_visible = false
+            if sync_window_placement(mut s) {
+                save_config_now(mut s)
+            }
         }
         .DismissBanner => {
             s.status_banner = .None
@@ -1728,6 +1768,7 @@ pub fn AppState.handle(
             cmds.focus(ui.Id.none())
         }
         .QuitApp => {
+            let _ = sync_window_placement(mut s)
             s.quit_requested = true
             ytm_native.os_allow_quit(true)
             if s.config_dirty {

@@ -23,6 +23,13 @@ pub struct AppConfig {
     pub repeat: RepeatMode = .Off,
     pub minimize_to_tray: bool = true,
     pub autoplay_radio: bool = true,
+    pub window_has_placement: bool = false,
+    pub window_x: i32 = 0,
+    pub window_y: i32 = 0,
+    pub window_w: i32 = 1280,
+    pub window_h: i32 = 820,
+    pub window_maximized: bool = false,
+    pub window_fullscreen: bool = false,
 }
 
 pub fn AppConfig.default() -> AppConfig {
