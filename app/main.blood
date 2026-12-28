@@ -30,27 +30,34 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
 
     let cfg: ytm_core.AppConfig = ytm_client.load_config()
     let session: Option<ytm_core.AuthSession> = ytm_client.load_session()
+    let downloads: ytm_core.DownloadsIndex = ytm_client.load_downloads_index()
     let api_initial_session: Option<ytm_core.AuthSession> = session.clone()
     let play_initial_session: Option<ytm_core.AuthSession> = session.clone()
+    let dl_initial_session: Option<ytm_core.AuthSession> = session.clone()
     let seed: u64 = ytm_native.unix_secs()
 
     let init_vol: f32 = cfg.volume
     let init_muted: bool = cfg.muted
-    let state: AppState = AppState.new(cfg, move session, seed)
+    let init_fade: bool = cfg.audio_fade
+    let state: AppState = AppState.new(cfg, move session, move downloads, seed)
 
     let api_req_ch: std.sync.Channel<WorkReq> = std.sync.Channel.new<WorkReq>(0u64)
     let play_req_ch: std.sync.Channel<PlayReq> = std.sync.Channel.new<PlayReq>(0u64)
     let art_req_ch: std.sync.Channel<ArtReq> = std.sync.Channel.new<ArtReq>(0u64)
     let auth_req_ch: std.sync.Channel<AuthReq> = std.sync.Channel.new<AuthReq>(0u64)
+    let dl_req_ch: std.sync.Channel<DownloadReq> = std.sync.Channel.new<DownloadReq>(0u64)
     let resp_ch: std.sync.Channel<WorkResp> = std.sync.Channel.new<WorkResp>(0u64)
     let art_gen: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+    let dl_gen: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     defer {
         std.sync.Channel.release(move api_req_ch)
         std.sync.Channel.release(move play_req_ch)
         std.sync.Channel.release(move art_req_ch)
         std.sync.Channel.release(move auth_req_ch)
+        std.sync.Channel.release(move dl_req_ch)
         std.sync.Channel.release(move resp_ch)
         std.sync.Shared.release_atomic(move art_gen)
+        std.sync.Shared.release_atomic(move dl_gen)
     }
 
     let exit_code: u8 = 0u8
@@ -61,20 +68,24 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
         let art_task_1 = fork { run_art_worker(art_req_ch, resp_ch, art_gen) }
         let art_task_2 = fork { run_art_worker(art_req_ch, resp_ch, art_gen) }
         let art_task_3 = fork { run_art_worker(art_req_ch, resp_ch, art_gen) }
-        let auth_task = fork { run_auth_worker(auth_req_ch, api_req_ch, play_req_ch, resp_ch) }
+        let auth_task = fork { run_auth_worker(auth_req_ch, api_req_ch, play_req_ch, dl_req_ch, resp_ch) }
+        let dl_task = fork { run_download_worker(dl_req_ch, resp_ch, dl_initial_session, dl_gen) }
         defer {
-            // Signal art workers to abort queued thumbnails immediately without draining the FIFO
+            // Signal art & download workers to abort immediately without draining FIFO
             store_art_gen(art_gen, ART_GEN_SHUTDOWN)
+            store_art_gen(dl_gen, ART_GEN_SHUTDOWN)
             let _ = play_req_ch.send(.Shutdown)
             let _ = api_req_ch.send(.Shutdown)
             let _ = art_req_ch.send(.Shutdown)
             let _ = art_req_ch.send(.Shutdown)
             let _ = art_req_ch.send(.Shutdown)
             let _ = auth_req_ch.send(.Shutdown)
+            let _ = dl_req_ch.send(.Shutdown)
             std.sync.Channel.close(play_req_ch)
             std.sync.Channel.close(api_req_ch)
             std.sync.Channel.close(art_req_ch)
             std.sync.Channel.close(auth_req_ch)
+            std.sync.Channel.close(dl_req_ch)
             std.sync.Channel.close(resp_ch)
             // Join play_task before audio_shutdown so InitAudio can never overlap shutdown
             let _ = std.tasks.Task.join(move play_task)
@@ -84,10 +95,11 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
             let _ = std.tasks.Task.join(move art_task_2)
             let _ = std.tasks.Task.join(move art_task_3)
             let _ = std.tasks.Task.join(move auth_task)
+            let _ = std.tasks.Task.join(move dl_task)
         }
 
         // Kick off WASAPI audio init asynchronously on play_worker before opening the UI window
-        let _ = play_req_ch.send(.InitAudio { volume: init_vol, muted: init_muted })
+        let _ = play_req_ch.send(.InitAudio { volume: init_vol, muted: init_muted, fade: init_fade })
         state.bootstrap(api_req_ch)
 
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -142,8 +154,8 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                 r.sh.every("app_tick", std.time.millis(80), Msg.Tick)
                 r.set_idle_wait_ms(80u64)
             } else if active_visual_playback {
-                r.sh.every("app_tick", std.time.millis(125), Msg.Tick)
-                r.set_idle_wait_ms(125u64)
+                // Dirty-checked 1 Hz UI clock/buffer updates (no forced 8 FPS GPU redraws!)
+                r.set_idle_wait_ms(if state.seeking { 50u64 } else { 500u64 })
             } else if !state.last_window_visible && (state.is_playing || state.is_buffering) {
                 // Hidden in tray while playing: zero UI draws, 1 Hz wake for 75% prefetch & EOF advance
                 r.set_idle_wait_ms(1000u64)
@@ -276,8 +288,10 @@ priv fn run_desktop_session(smoke_screenshot_path: Option<str>) -> u8 needs {
                             play_req_ch,
                             art_req_ch,
                             auth_req_ch,
+                            dl_req_ch,
                             resp_ch,
                             art_gen,
+                            dl_gen,
                         )
                         if state.quit_requested {
                             let _ = r.end_on_any(slot, move sink)

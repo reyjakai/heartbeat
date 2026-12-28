@@ -21,11 +21,24 @@ pub enum WorkReq {
 }
 
 pub enum PlayReq {
-    InitAudio { volume: f32, muted: bool }
+    InitAudio { volume: f32, muted: bool, fade: bool }
     WarmCipher
     SetSession { session: Option<ytm_core.AuthSession> }
     ResolveAndPlay { play_seq: u64, track: ytm_core.Track }
     PrefetchNext { video_id: str }
+    Shutdown
+}
+
+pub enum DownloadReq {
+    SetSession { session: Option<ytm_core.AuthSession> }
+    DownloadPlaylist {
+        dl_seq: u64,
+        playlist_id: str,
+        title: str,
+        subtitle: str,
+        thumbnail_url: str,
+        tracks: Vec<ytm_core.Track>,
+    }
     Shutdown
 }
 
@@ -59,6 +72,20 @@ pub enum WorkResp {
     ArtDecoded { art: DecodedArt }
     ArtFailed { url: str }
     ArtSkipped { url: str, gen: u64 }
+    DownloadProgress {
+        playlist_id: str,
+        done: u64,
+        total: u64,
+        current_title: str,
+        index: ytm_core.DownloadsIndex,
+    }
+    DownloadFinished {
+        playlist_id: str,
+        index: ytm_core.DownloadsIndex,
+        saved: u64,
+        failed: u64,
+        cancelled: bool,
+    }
 }
 
 pub const ART_GEN_SHUTDOWN: u64 = std.u64.MAX
@@ -99,7 +126,7 @@ pub fn run_play_worker(
     play_req_ch: std.sync.Channel<PlayReq>,
     resp_ch: std.sync.Channel<WorkResp>,
     initial_session: Option<ytm_core.AuthSession>,
-) needs { ytm_native.YtmSys } {
+) needs { ytm_native.YtmSys, std.sys.Fs } {
     let client: ytm_client.YtmClient = ytm_client.YtmClient.new(initial_session)
     loop {
         let req_opt: Option<PlayReq> = try {
@@ -114,10 +141,11 @@ pub fn run_play_worker(
             .Shutdown => {
                 break
             }
-            .InitAudio { volume, muted } => {
+            .InitAudio { volume, muted, fade } => {
                 let _ = ytm_native.audio_init()
                 ytm_native.audio_set_volume(volume)
                 ytm_native.audio_set_muted(muted)
+                ytm_native.audio_set_fade(fade)
                 send_resp(resp_ch, .AudioInitialized)
             }
             .WarmCipher => {
@@ -127,6 +155,32 @@ pub fn run_play_worker(
                 client.set_session(session)
             }
             .ResolveAndPlay { play_seq, track } => {
+                // Prefer offline downloaded audio file on disk if available (instant, zero buffering!)
+                if ytm_client.find_local_audio_file(track.video_id) is .Some((local_path, codec_hint)) {
+                    let dur_opt: Option<f64> = match track.duration_secs {
+                        .Some(secs) => .Some(secs.to_f64()),
+                        .None => .None,
+                    }
+                    let local_stream: ytm_core.AudioStreamInfo = ytm_core.AudioStreamInfo {
+                        video_id: track.video_id.clone(),
+                        url: move local_path,
+                        mime_type: if codec_hint == "m4a" { "audio/mp4" } else { "audio/webm" },
+                        codec_hint: move codec_hint,
+                        bitrate: 0u32,
+                        content_length: .None,
+                        duration_secs: dur_opt,
+                        user_agent: "",
+                        title: track.title.clone(),
+                        artist: track.artist.clone(),
+                        thumbnail_url: track.thumbnail_url.clone(),
+                    }
+                    send_resp(resp_ch, .StreamResolved {
+                        play_seq: play_seq,
+                        track: move track,
+                        stream: move local_stream,
+                    })
+                    continue
+                }
                 match client.resolve_audio_stream(track.video_id) {
                     .Ok(stream) => {
                         send_resp(resp_ch, .StreamResolved {
@@ -144,7 +198,9 @@ pub fn run_play_worker(
                 }
             }
             .PrefetchNext { video_id } => {
-                let _ = client.resolve_audio_stream(video_id)
+                if ytm_client.find_local_audio_file(video_id).is_none() {
+                    let _ = client.resolve_audio_stream(video_id)
+                }
             }
         }
     }
@@ -238,6 +294,7 @@ pub fn run_auth_worker(
     auth_req_ch: std.sync.Channel<AuthReq>,
     api_req_ch: std.sync.Channel<WorkReq>,
     play_req_ch: std.sync.Channel<PlayReq>,
+    dl_req_ch: std.sync.Channel<DownloadReq>,
     resp_ch: std.sync.Channel<WorkResp>,
 ) needs { ytm_native.YtmSys, std.sys.Fs } {
     loop {
@@ -258,12 +315,170 @@ pub fn run_auth_worker(
                     .Ok(session) => {
                         let _ = api_req_ch.send(.SetSession { session: .Some(session.clone()) })
                         let _ = play_req_ch.send(.SetSession { session: .Some(session.clone()) })
+                        let _ = dl_req_ch.send(.SetSession { session: .Some(session.clone()) })
                         send_resp(resp_ch, .AuthSucceeded { session: move session })
                     }
                     .Err(e) => {
                         send_resp(resp_ch, .AuthFailed { error: move e })
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Dedicated background playlist download worker: downloads Opus/AAC tracks + cover art
+/// into `%LOCALAPPDATA%\heartbeat\downloads\` without interfering with live playback.
+pub fn run_download_worker(
+    dl_req_ch: std.sync.Channel<DownloadReq>,
+    resp_ch: std.sync.Channel<WorkResp>,
+    initial_session: Option<ytm_core.AuthSession>,
+    dl_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { ytm_native.YtmSys, std.sys.Fs } {
+    let client: ytm_client.YtmClient = ytm_client.YtmClient.new(initial_session)
+    loop {
+        if load_art_gen(dl_gen) == ART_GEN_SHUTDOWN {
+            break
+        }
+        let req_opt: Option<DownloadReq> = try {
+            .Some(dl_req_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None
+        }
+        let .Some(req) = move req_opt else {
+            break
+        }
+        match move req {
+            .Shutdown => {
+                break
+            }
+            .SetSession { session } => {
+                client.set_session(session)
+            }
+            .DownloadPlaylist { dl_seq, playlist_id, title, subtitle, thumbnail_url, tracks } => {
+                // Pre-cache hero artwork for offline display
+                if !thumbnail_url.is_empty() {
+                    let hero_u: str = ytm_core.upscale_ytm_thumbnail(thumbnail_url, 180u32)
+                    let _ = ytm_client.fetch_artwork_bytes(hero_u)
+                }
+
+                let total: u64 = tracks.len()
+                let saved_tracks: Vec<ytm_core.DownloadedTrack> = []
+                let saved_count: u64 = 0u64
+                let failed_count: u64 = 0u64
+                let cancelled: bool = false
+
+                for i in 0u64..total {
+                    let cur_gen: u64 = load_art_gen(dl_gen)
+                    if cur_gen == ART_GEN_SHUTDOWN || cur_gen != dl_seq {
+                        cancelled = true
+                        break
+                    }
+
+                    let tr: ytm_core.Track = tracks[i].clone()
+                    let stem: str = ytm_client.sanitize_download_id(tr.video_id)
+                    if stem.is_empty() {
+                        failed_count += 1u64
+                        continue
+                    }
+
+                    let cur_idx: ytm_core.DownloadsIndex = ytm_client.load_downloads_index()
+                    send_resp(resp_ch, .DownloadProgress {
+                        playlist_id: playlist_id.clone(),
+                        done: i,
+                        total: total,
+                        current_title: tr.title.clone(),
+                        index: cur_idx,
+                    })
+
+                    // Pre-cache track artwork for offline viewing
+                    if !tr.thumbnail_url.is_empty() {
+                        let art_small: str = ytm_core.upscale_ytm_thumbnail(tr.thumbnail_url, 96u32)
+                        let _ = ytm_client.fetch_artwork_bytes(art_small)
+                        let art_big: str = tr.thumb_sized(180u32)
+                        let _ = ytm_client.fetch_artwork_bytes(art_big)
+                    }
+
+                    // Reuse already-downloaded file on disk if present
+                    if ytm_client.find_local_audio_file(tr.video_id) is .Some((_, existing_codec)) {
+                        let ext: str = if existing_codec == "m4a" { "m4a" } else { "webm" }
+                        saved_tracks.push(ytm_core.DownloadedTrack {
+                            video_id: tr.video_id.clone(),
+                            title: tr.title.clone(),
+                            artist: tr.artist.clone(),
+                            album: tr.album.clone(),
+                            duration_text: tr.duration_text.clone(),
+                            duration_secs: tr.duration_secs,
+                            thumbnail_url: tr.thumbnail_url.clone(),
+                            filename: "$stem.$ext",
+                            codec_hint: move existing_codec,
+                            content_length: 0u64,
+                            bitrate: 0u32,
+                        })
+                        saved_count += 1u64
+                    } else {
+                        match client.resolve_audio_stream(tr.video_id) {
+                            .Ok(stream) => {
+                                let ext: str = if stream.codec_hint == "m4a" { "m4a" } else { "webm" }
+                                let fname: str = "$stem.$ext"
+                                if ytm_client.downloaded_audio_path(fname) is .Some(dest_path) {
+                                    let exp_len: u64 = stream.content_length ?? 0u64
+                                    let dl_ok: bool = ytm_native.audio_download_file(
+                                        stream.url,
+                                        stream.user_agent,
+                                        dest_path,
+                                        exp_len,
+                                    )
+                                    if dl_ok {
+                                        saved_tracks.push(ytm_core.DownloadedTrack {
+                                            video_id: tr.video_id.clone(),
+                                            title: tr.title.clone(),
+                                            artist: tr.artist.clone(),
+                                            album: tr.album.clone(),
+                                            duration_text: tr.duration_text.clone(),
+                                            duration_secs: tr.duration_secs,
+                                            thumbnail_url: tr.thumbnail_url.clone(),
+                                            filename: move fname,
+                                            codec_hint: stream.codec_hint.clone(),
+                                            content_length: exp_len,
+                                            bitrate: stream.bitrate,
+                                        })
+                                        saved_count += 1u64
+                                    } else {
+                                        failed_count += 1u64
+                                    }
+                                } else {
+                                    failed_count += 1u64
+                                }
+                            }
+                            .Err(_) => {
+                                failed_count += 1u64
+                            }
+                        }
+                    }
+
+                    // Persist partial progress after each saved track so offline library stays durable
+                    if !saved_tracks.is_empty() {
+                        let idx_now: ytm_core.DownloadsIndex = ytm_client.load_downloads_index()
+                        let pl_now: ytm_core.DownloadedPlaylist = ytm_core.DownloadedPlaylist {
+                            id: playlist_id.clone(),
+                            title: title.clone(),
+                            subtitle: subtitle.clone(),
+                            thumbnail_url: thumbnail_url.clone(),
+                            tracks: saved_tracks.clone(),
+                        }
+                        ytm_client.upsert_downloaded_playlist(mut idx_now, move pl_now)
+                    }
+                }
+
+                let final_index: ytm_core.DownloadsIndex = ytm_client.load_downloads_index()
+                send_resp(resp_ch, .DownloadFinished {
+                    playlist_id: move playlist_id,
+                    index: move final_index,
+                    saved: saved_count,
+                    failed: failed_count,
+                    cancelled: cancelled,
+                })
             }
         }
     }

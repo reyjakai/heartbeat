@@ -824,6 +824,7 @@ test "AppConfig decodes legacy config.json and round-trips multi-monitor placeme
     assert legacy.window_h == 820
     assert !legacy.window_maximized
     assert !legacy.window_fullscreen
+    assert !legacy.audio_fade
 
     let saved: AppConfig = AppConfig {
         volume: 0.65,
@@ -832,6 +833,7 @@ test "AppConfig decodes legacy config.json and round-trips multi-monitor placeme
         repeat: .One,
         minimize_to_tray: true,
         autoplay_radio: true,
+        audio_fade: false,
         window_has_placement: true,
         window_x: -1850,
         window_y: 120,

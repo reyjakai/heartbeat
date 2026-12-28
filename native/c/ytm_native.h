@@ -88,6 +88,13 @@ void     ytm_audio_stop(void);
 void     ytm_audio_seek(double secs);
 void     ytm_audio_set_volume(float vol);
 void     ytm_audio_set_muted(int32_t muted);
+void     ytm_audio_set_fade(int32_t enabled);
+int32_t  ytm_audio_download_file(
+    const uint8_t *url, size_t url_len,
+    const uint8_t *ua, size_t ua_len,
+    const uint8_t *dest_path, size_t dest_len,
+    uint64_t expected_len
+);
 int32_t  ytm_audio_is_playing(void);
 int32_t  ytm_audio_is_buffering(void);
 uint64_t ytm_audio_position_ms(void);

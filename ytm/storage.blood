@@ -389,3 +389,169 @@ pub fn fetch_artwork_bytes(url: str) -> Option<Vec<u8>> needs { ytm_native.YtmSy
     }
     .None
 }
+
+// ============================================================================
+// Offline Playlist Downloads Storage (%LOCALAPPDATA%\heartbeat\downloads\)
+// ============================================================================
+
+/// Sanitizes a video/playlist ID into a safe filename stem (`[A-Za-z0-9_-]`, max 48 bytes).
+pub fn sanitize_download_id(raw: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(raw)
+    let out: Vec<u8> = Vec.with_capacity(std.num.min<u64>(bs.len(), 48u64))
+    for i in 0u64..bs.len() {
+        if out.len() >= 48u64 {
+            break
+        }
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn downloads_dir() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(app_dir) = app_data_dir() else { return .None }
+    let dir: str = join_path(app_dir, "downloads")
+    let _ = ensure_dir(dir)
+    .Some(move dir)
+}
+
+pub fn downloads_audio_dir() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(dl_dir) = downloads_dir() else { return .None }
+    let dir: str = join_path(dl_dir, "audio")
+    let _ = ensure_dir(dir)
+    .Some(move dir)
+}
+
+pub fn downloads_index_path() -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(dl_dir) = downloads_dir() else { return .None }
+    .Some(join_path(dl_dir, "index.json"))
+}
+
+pub fn downloaded_audio_path(filename: str) -> Option<str> needs { ytm_native.YtmSys, std.sys.Fs } {
+    if filename.is_empty() || filename.contains("/") || filename.contains("\\") || filename.contains("..") {
+        return .None
+    }
+    let .Some(dir) = downloads_audio_dir() else { return .None }
+    .Some(join_path(dir, filename))
+}
+
+/// Checks if `video_id` has an offline audio file already downloaded on disk.
+/// Returns `.Some((full_path, codec_hint))` when found.
+pub fn find_local_audio_file(video_id: str) -> Option<(str, str)> needs { ytm_native.YtmSys, std.sys.Fs } {
+    let stem: str = sanitize_download_id(video_id)
+    if stem.is_empty() {
+        return .None
+    }
+    let .Some(dir) = downloads_audio_dir() else { return .None }
+    let webm_path: str = join_path(dir, "$stem.webm")
+    if file_exists(webm_path) {
+        return .Some((move webm_path, "webm"))
+    }
+    let m4a_path: str = join_path(dir, "$stem.m4a")
+    if file_exists(m4a_path) {
+        return .Some((move m4a_path, "m4a"))
+    }
+    .None
+}
+
+pub fn load_downloads_index() -> ytm_core.DownloadsIndex needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(path) = downloads_index_path() else {
+        return ytm_core.DownloadsIndex {}
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return ytm_core.DownloadsIndex {}
+    }
+    try {
+        std.json.decode<ytm_core.DownloadsIndex>(text)?
+    } catch {
+        std.json.Bad { .. } => ytm_core.DownloadsIndex {}
+    }
+}
+
+pub fn save_downloads_index(index: ytm_core.DownloadsIndex) needs { ytm_native.YtmSys, std.sys.Fs } {
+    let .Some(path) = downloads_index_path() else {
+        return
+    }
+    let raw: str = std.json.encode<ytm_core.DownloadsIndex>(index)
+    let pretty: str = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw.clone()
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(pretty)
+    let _ = write_bytes_best_effort(path, bytes)
+}
+
+/// Inserts or replaces a playlist entry in `index` and persists `index.json`.
+pub fn upsert_downloaded_playlist(
+    mut index: ytm_core.DownloadsIndex,
+    move pl: ytm_core.DownloadedPlaylist,
+) needs { ytm_native.YtmSys, std.sys.Fs } {
+    for i in 0u64..index.playlists.len() {
+        if index.playlists[i].id == pl.id {
+            index.playlists[i] = move pl
+            save_downloads_index(index)
+            return
+        }
+    }
+    index.playlists.push(move pl)
+    save_downloads_index(index)
+}
+
+/// Removes a playlist from `index.json` and deletes any audio files no longer referenced
+/// by any remaining downloaded playlist.
+pub fn delete_downloaded_playlist(playlist_id: str) -> ytm_core.DownloadsIndex needs { ytm_native.YtmSys, std.sys.Fs } {
+    let index: ytm_core.DownloadsIndex = load_downloads_index()
+    let removed_files: Vec<str> = []
+    let kept: Vec<ytm_core.DownloadedPlaylist> = []
+
+    for i in 0u64..index.playlists.len() {
+        if index.playlists[i].id == playlist_id {
+            for j in 0u64..index.playlists[i].tracks.len() {
+                removed_files.push(index.playlists[i].tracks[j].filename.clone())
+            }
+        } else {
+            kept.push(index.playlists[i].clone())
+        }
+    }
+
+    let next_index: ytm_core.DownloadsIndex = ytm_core.DownloadsIndex { playlists: move kept }
+    save_downloads_index(next_index)
+
+    // Delete unreferenced audio files cleanly
+    for i in 0u64..removed_files.len() {
+        let fname: str = removed_files[i].clone()
+        let still_used: bool = false
+        for p in 0u64..next_index.playlists.len() {
+            for t in 0u64..next_index.playlists[p].tracks.len() {
+                if next_index.playlists[p].tracks[t].filename == fname {
+                    still_used = true
+                    break
+                }
+            }
+            if still_used {
+                break
+            }
+        }
+        if !still_used {
+            if downloaded_audio_path(fname) is .Some(full) {
+                let _ = remove_if_exists(full)
+            }
+        }
+    }
+
+    next_index
+}

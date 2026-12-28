@@ -143,7 +143,7 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: AppState) {
                     }
                 }
 
-                // 5 Navigation items
+                // 6 Navigation items
                 v.col("nav", ui.Box {
                     w: .Fill,
                     h: .Hug,
@@ -154,6 +154,9 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: AppState) {
                     draw_nav_item(mut v, s, "nav_explore", .Explore, "◎", "Explore")
                     draw_nav_item(mut v, s, "nav_library", .Library, "▤", "Library")
                     draw_nav_item(mut v, s, "nav_liked", .LikedSongs, "♥", "Liked Songs")
+                    let dl_n: u64 = s.downloads.playlists.len()
+                    let dl_lbl: str = if dl_n > 0u64 { "Downloads ($dl_n)" } else { "Downloads" }
+                    draw_nav_item(mut v, s, "nav_downloads", .Downloads, "⬇", dl_lbl)
                     draw_nav_item(mut v, s, "nav_search", .Search, "⌕", "Search")
                 }
             }
@@ -190,6 +193,23 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: AppState) {
                     v.on_click(.ToggleMinimizeToTray)
                     v.text("lbl", "Close to Tray", tray_lbl)
                     v.text("val", if tray_on { "ON" } else { "OFF" }, tray_val)
+                }
+
+                let fade_on: bool = s.config.audio_fade
+                let fade_val = v.style(ui.Style {
+                    color: .Some(if fade_on { c_success() } else { c_text_muted() }),
+                    font: f_small_bold(),
+                })
+                v.row("fade_toggle", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    align: .Center,
+                    justify: .SpaceBetween,
+                    style: tray_st,
+                }) { mut v =>
+                    v.on_click(.ToggleAudioFade)
+                    v.text("lbl", "Play/Pause Fade", tray_lbl)
+                    v.text("val", if fade_on { "ON" } else { "OFF" }, fade_val)
                 }
 
                 let hint_st = v.style(ui.Style {
@@ -659,6 +679,20 @@ priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.C
                     }
                 }
                 if !col.tracks.is_empty() {
+                    let col_dl_id: str = if !col.browse_id.is_empty() {
+                        col.browse_id.clone()
+                    } else if col.playlist_id is .Some(p) && !p.is_empty() {
+                        p.clone()
+                    } else {
+                        "VL_LIKED"
+                    }
+                    let is_downloading: bool = if s.active_download_id is .Some(aid) {
+                        aid == col_dl_id
+                    } else {
+                        false
+                    }
+                    let is_downloaded: bool = s.is_playlist_downloaded(col_dl_id)
+
                     v.row("hero_btns", ui.Box {
                         w: .Hug,
                         h: .Hug,
@@ -681,8 +715,37 @@ priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.C
                             color: .Some(c_text_primary()),
                             font: f_body_bold(),
                         })
+                        let dl_done_st = v.style(ui.Style {
+                            bg: .Some(c_bg_elevated()),
+                            hover_bg: .Some(c_bg_hover()),
+                            border: .Some(c_success()),
+                            border_w: 1.0,
+                            corners: .Capsule,
+                            pad: ui.Insets.xy(16.0, 8.0),
+                            color: .Some(c_success()),
+                            font: f_body_bold(),
+                        })
+                        let dl_del_st = v.style(ui.Style {
+                            bg: .Some(c_bg_elevated()),
+                            hover_bg: .Some(c_bg_hover()),
+                            corners: .Capsule,
+                            pad: ui.Insets.xy(12.0, 8.0),
+                            color: .Some(c_text_muted()),
+                            font: f_body(),
+                        })
                         v.button_styled("btn_play_all", "▶  Play All", play_st, .PlayAllCollection)
                         v.button_styled("btn_shuffle_col", "⇄  Shuffle", shuf_st, .ShuffleCollection)
+                        if is_downloading {
+                            let prog_lbl: str = "⏳  ${s.download_done}/${s.download_total}  ✕"
+                            v.button_styled("btn_dl_cancel", prog_lbl, shuf_st, .CancelActiveDownload)
+                        } else if is_downloaded {
+                            let dl_cnt: u64 = s.downloaded_track_count(col_dl_id)
+                            let done_lbl: str = "✓  Downloaded ($dl_cnt)"
+                            v.button_styled("btn_dl_sync", done_lbl, dl_done_st, .DownloadCurrentCollection)
+                            v.button_styled("btn_dl_remove", "Remove", dl_del_st, .DeleteDownloadedPlaylist { playlist_id: col_dl_id })
+                        } else {
+                            v.button_styled("btn_dl_col", "⬇  Download", shuf_st, .DownloadCurrentCollection)
+                        }
                     }
                 }
             }
@@ -740,8 +803,18 @@ priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.C
                             v.text("a", ytm_core.trunc_utf8(col.tracks[idx].artist, 64u64), a_st)
                         }
                     }
-                    if !col.tracks[idx].duration_text.is_empty() {
-                        v.text("dur", col.tracks[idx].duration_text, dur_st)
+                    let tr_dl: bool = s.is_track_downloaded(col.tracks[idx].video_id)
+                    v.row("right_meta", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        if tr_dl {
+                            let dl_ico_st = v.style(ui.Style {
+                                color: .Some(c_success()),
+                                font: f_micro(),
+                            })
+                            v.text("dl_b", "⬇", dl_ico_st)
+                        }
+                        if !col.tracks[idx].duration_text.is_empty() {
+                            v.text("dur", col.tracks[idx].duration_text, dur_st)
+                        }
                     }
                 }
             }
@@ -749,6 +822,135 @@ priv fn draw_collection_detail(mut v: ui.View<Msg>, s: AppState, col: ytm_core.C
 
         if !col.extra_shelves.is_empty() {
             draw_shelves(mut v, s, col.extra_shelves, "", true)
+        }
+    }
+}
+
+priv fn draw_downloads_page(mut v: ui.View<Msg>, s: AppState) {
+    let title_st = v.style(ui.Style {
+        color: .Some(c_text_primary()),
+        font: f_hero(),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(c_text_secondary()),
+        font: f_body(),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_text_muted()),
+        font: f_small(),
+    })
+
+    v.col("downloads_page", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 16.0,
+        pad: ui.Insets.all(24.0),
+    }) { mut v =>
+        v.col("dl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("t", "Downloads", title_st)
+            v.text("s", "Offline playlists stored locally — plays instantly with zero network buffering.", sub_st)
+        }
+
+        if s.active_download_id is .Some(_) {
+            let prog_st = v.style(ui.Style {
+                bg: .Some(c_bg_surface()),
+                border: .Some(c_border_strong()),
+                border_w: 1.0,
+                radius: 8.0,
+                pad: ui.Insets.xy(16.0, 12.0),
+            })
+            let cancel_st = v.style(ui.Style {
+                bg: .Some(c_bg_elevated()),
+                hover_bg: .Some(c_bg_hover()),
+                radius: 6.0,
+                pad: ui.Insets.xy(12.0, 6.0),
+                color: .Some(c_text_primary()),
+                font: f_small_bold(),
+            })
+            v.row("dl_active", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 12.0,
+                align: .Center,
+                justify: .SpaceBetween,
+                style: prog_st,
+            }) { mut v =>
+                let info_txt: str = "Downloading ${s.download_done} / ${s.download_total} — ${ytm_core.trunc_utf8(s.download_current_title, 48u64)}"
+                v.text("info", info_txt, sub_st)
+                v.button_styled("btn_cancel", "Cancel", cancel_st, .CancelActiveDownload)
+            }
+        }
+
+        if s.downloads.playlists.is_empty() {
+            let empty_st = v.style(ui.Style {
+                bg: .Some(c_bg_surface()),
+                border: .Some(c_border_subtle()),
+                border_w: 1.0,
+                radius: 10.0,
+                pad: ui.Insets.all(28.0),
+            })
+            v.col("dl_empty", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: empty_st }) { mut v =>
+                v.text("et", "No playlists downloaded yet.", sub_st)
+                v.text("eh", "Open any Playlist, Album, or Liked Songs and click \"⬇ Download\" to save it for offline playback.", muted_st)
+            }
+        } else {
+            let row_st = v.style(ui.Style {
+                bg: .Some(c_bg_surface()),
+                hover_bg: .Some(c_bg_hover()),
+                border: .Some(c_border_subtle()),
+                border_w: 1.0,
+                radius: 8.0,
+                pad: ui.Insets.xy(14.0, 10.0),
+            })
+            let name_st = v.style(ui.Style {
+                color: .Some(c_text_primary()),
+                font: f_body_bold(),
+            })
+            let play_st = v.style(ui.Style {
+                bg: .Some(c_accent()),
+                hover_bg: .Some(c_accent_hover()),
+                corners: .Capsule,
+                pad: ui.Insets.xy(14.0, 6.0),
+                color: .Some(c_text_primary()),
+                font: f_small_bold(),
+            })
+            let rm_st = v.style(ui.Style {
+                bg: .Some(c_bg_elevated()),
+                hover_bg: .Some(c_bg_hover()),
+                corners: .Capsule,
+                pad: ui.Insets.xy(12.0, 6.0),
+                color: .Some(c_text_muted()),
+                font: f_small(),
+            })
+
+            v.col("dl_list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0u64..s.downloads.playlists.len() {
+                    let pid: str = s.downloads.playlists[i].id.clone()
+                    let thumb: str = ytm_core.upscale_ytm_thumbnail(s.downloads.playlists[i].thumbnail_url, 180u32)
+                    let cnt: u64 = s.downloads.playlists[i].tracks.len()
+                    v.row_at("dl_pl", i, ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 14.0,
+                        align: .Center,
+                        justify: .SpaceBetween,
+                        style: row_st,
+                    }) { mut v =>
+                        v.on_click(.OpenDownloadedPlaylist { playlist_id: pid.clone() })
+                        v.row("left", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                            draw_artwork(mut v, s, "art", thumb, 56.0, 6.0, false, "♫", f_icon_md())
+                            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("nm", s.downloads.playlists[i].title, name_st)
+                                v.text("cnt", "$cnt tracks • Available offline", muted_st)
+                            }
+                        }
+                        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.button_styled("play", "▶ Play", play_st, .PlayDownloadedPlaylist { playlist_id: pid.clone() })
+                            v.button_styled("del", "Remove", rm_st, .DeleteDownloadedPlaylist { playlist_id: pid })
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -926,6 +1128,9 @@ priv fn draw_main_content(mut v: ui.View<Msg>, s: AppState) {
                                 v.text("msg", "No liked songs found.", muted_st)
                             }
                         }
+                    }
+                    .Downloads => {
+                        draw_downloads_page(mut v, s)
                     }
                     .Search => {
                         if s.search_query.is_empty() {
@@ -1147,16 +1352,23 @@ priv fn draw_player_bar(mut v: ui.View<Msg>, s: AppState) {
     let vw: f32 = std.num.max<f32>(v.width(), 320.0)
     let is_seeking: bool = s.seeking
     let has_dur: bool = dur > 0.1
+    let buf_ratio: f32 = std.num.clamp<f32>(s.buffered_ratio, 0.0f32, 1.0f32)
 
     v.col("player_bar", ui.Box { w: .Fill, h: .Fixed { pt: 88.0 }, style: player_st }) { mut v =>
         v.rect("pl_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: border_st })
 
-        // Interactive full-width Seek Bar (12px tall)
+        // Interactive full-width Seek Bar (12px tall) with buffered range indicator
         v.canvas_static("seek_bar", ui.Size { w: vw, h: 12.0 }) { mut c =>
             let cy: f32 = 6.0
             let track_h: f32 = if is_seeking { 6.0 } else { 4.0 }
             let bg_s = ui.canvas.StrokeStyle { width: track_h, ink: c_bg_elevated() }
             c.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(vw, cy), bg_s)
+
+            let buf_x: f32 = std.num.max<f32>(buf_ratio, progress) * vw
+            if has_dur && buf_x > 0.5 {
+                let buf_s = ui.canvas.StrokeStyle { width: track_h, ink: c_border_strong() }
+                c.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(buf_x, cy), buf_s)
+            }
 
             let fill_x: f32 = progress * vw
             if fill_x > 0.5 {

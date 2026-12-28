@@ -1463,13 +1463,39 @@ int32_t ytm_os_attach_window(const uint8_t *win_title, size_t title_len) {
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
     }
 
-    // Apply procedural crimson YTM icon to taskbar & titlebar
+    // Prefer embedded multi-resolution EXE icon (resource #1); fall back to procedural HICON
     if (g_app_icon == NULL) {
-        g_app_icon = create_ytm_hicon();
+        g_app_icon = (HICON)LoadImageW(
+            GetModuleHandleW(NULL),
+            MAKEINTRESOURCEW(1),
+            IMAGE_ICON,
+            32,
+            32,
+            LR_DEFAULTCOLOR
+        );
+        if (g_app_icon == NULL) {
+            g_app_icon = create_ytm_hicon();
+        }
     }
     if (g_app_icon != NULL) {
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_app_icon);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_app_icon);
+        HICON hbig = (HICON)LoadImageW(
+            GetModuleHandleW(NULL),
+            MAKEINTRESOURCEW(1),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED
+        );
+        HICON hsmall = (HICON)LoadImageW(
+            GetModuleHandleW(NULL),
+            MAKEINTRESOURCEW(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)(hbig != NULL ? hbig : g_app_icon));
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)(hsmall != NULL ? hsmall : g_app_icon));
     }
 
     // Subclass main window proc for WM_CLOSE and WM_MOUSEWHEEL
@@ -1543,7 +1569,7 @@ void ytm_os_hide_window(void) {
 int32_t ytm_os_is_window_visible(void) {
     HWND hwnd = load_main_hwnd();
     if (hwnd == NULL || !IsWindow(hwnd)) return 0;
-    return IsWindowVisible(hwnd) ? 1 : 0;
+    return (IsWindowVisible(hwnd) && !IsIconic(hwnd)) ? 1 : 0;
 }
 
 int32_t ytm_os_get_window_placement(int32_t *out_vals, size_t len) {

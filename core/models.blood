@@ -23,6 +23,7 @@ pub struct AppConfig {
     pub repeat: RepeatMode = .Off,
     pub minimize_to_tray: bool = true,
     pub autoplay_radio: bool = true,
+    pub audio_fade: bool = false,
     pub window_has_placement: bool = false,
     pub window_x: i32 = 0,
     pub window_y: i32 = 0,
@@ -402,12 +403,58 @@ pub fn AuthSession.from_pairs(pairs: Vec<(str, str)>) -> Result<AuthSession, str
     .Ok(move session)
 }
 
+@derive(std.Json)
+pub struct DownloadedTrack {
+    pub video_id: str,
+    pub title: str,
+    pub artist: str,
+    pub album: Option<str> = .None,
+    pub duration_text: str = "",
+    pub duration_secs: Option<u64> = .None,
+    pub thumbnail_url: str = "",
+    pub filename: str,
+    pub codec_hint: str = "webm",
+    pub content_length: u64 = 0u64,
+    pub bitrate: u32 = 0u32,
+}
+
+pub fn DownloadedTrack.to_track(dt: DownloadedTrack) -> Track {
+    Track {
+        video_id: dt.video_id.clone(),
+        title: dt.title.clone(),
+        artist: dt.artist.clone(),
+        album: dt.album.clone(),
+        album_browse_id: .None,
+        artist_browse_id: .None,
+        duration_text: dt.duration_text.clone(),
+        duration_secs: dt.duration_secs,
+        thumbnail_url: dt.thumbnail_url.clone(),
+        playlist_id: .None,
+        like_status: .Indifferent,
+    }
+}
+
+@derive(std.Json)
+pub struct DownloadedPlaylist {
+    pub id: str,
+    pub title: str,
+    pub subtitle: str = "",
+    pub thumbnail_url: str = "",
+    pub tracks: Vec<DownloadedTrack> = [],
+}
+
+@derive(std.Json)
+pub struct DownloadsIndex {
+    pub playlists: Vec<DownloadedPlaylist> = [],
+}
+
 @derive(Copy, Eq)
 pub enum NavPage {
     Home,
     Explore,
     Library,
     LikedSongs,
+    Downloads,
     Search,
     Collection,
 }

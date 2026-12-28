@@ -452,8 +452,16 @@ priv fn finalize_web_remix_candidate(
         move resolved
     } else if candidate.url is .Some(raw_url) {
         if ytm_native.cipher_resolve(raw_url, "", "") is .Some(resolved) {
+            // If URL carries YouTube's `n=` throttle param and QuickJS left it untouched,
+            // fall through to ANDROID_VR rather than streaming a throttled 50 KB/s URL.
+            if (raw_url.contains("&n=") || raw_url.contains("?n=")) && resolved == raw_url {
+                return .Err("WEB_REMIX n-parameter was not transformed (would be throttled)")
+            }
             move resolved
         } else {
+            if raw_url.contains("&n=") || raw_url.contains("?n=") {
+                return .Err("WEB_REMIX n-parameter decipher failed (falling back to ANDROID_VR)")
+            }
             raw_url.clone()
         }
     } else {

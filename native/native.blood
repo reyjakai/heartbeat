@@ -41,6 +41,13 @@ pub shareable extern service YtmSys {
     fn audio_seek(secs: f64) = "ytm_audio_seek"
     fn audio_set_volume(vol: f32) = "ytm_audio_set_volume"
     fn audio_set_muted(muted: i32) = "ytm_audio_set_muted"
+    fn audio_set_fade(enabled: i32) = "ytm_audio_set_fade"
+    fn audio_download_file(
+        url: [u8],
+        ua: [u8],
+        dest_path: [u8],
+        expected_len: u64,
+    ) -> i32 = "ytm_audio_download_file"
     fn audio_is_playing() -> i32 = "ytm_audio_is_playing"
     fn audio_is_buffering() -> i32 = "ytm_audio_is_buffering"
     fn audio_position_ms() -> u64 = "ytm_audio_position_ms"
@@ -434,6 +441,22 @@ pub fn audio_set_volume(vol: f32) needs { YtmSys } {
 
 pub fn audio_set_muted(muted: bool) needs { YtmSys } {
     YtmSys.audio_set_muted(if muted { 1 } else { 0 })
+}
+
+pub fn audio_set_fade(enabled: bool) needs { YtmSys } {
+    YtmSys.audio_set_fade(if enabled { 1 } else { 0 })
+}
+
+pub fn audio_download_file(
+    url: str,
+    ua: str,
+    dest_path: str,
+    expected_len: u64,
+) -> bool needs { YtmSys } {
+    let ub = std.bytes.of_str(url)
+    let uab = std.bytes.of_str(ua)
+    let pb = std.bytes.of_str(dest_path)
+    YtmSys.audio_download_file(ub.view_of(), uab.view_of(), pb.view_of(), expected_len) != 0
 }
 
 pub fn audio_fast_state(mut out_u64: [u64], mut out_f32: [f32]) needs { YtmSys } {

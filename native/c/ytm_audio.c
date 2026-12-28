@@ -51,12 +51,12 @@ static const GUID YTM_IID_IMFTransform =
 // Constants & Safe Numeric / String Helpers
 // ============================================================================
 
-#define YTM_FIRST_CHUNK_SIZE      (64u * 1024u)                // Fast 64 KiB initial chunk for instant track start
-#define YTM_CHUNK_SIZE            (512u * 1024u)
+#define YTM_FIRST_CHUNK_SIZE      (256u * 1024u)               // 256 KiB (~13s Opus) initial chunk for instant, stutter-free start
+#define YTM_CHUNK_SIZE            (1024u * 1024u)              // 1 MiB (~52s Opus) chunks for minimal HTTP/2 roundtrips
 #define YTM_MAX_STREAM_BYTES      (512ULL * 1024ULL * 1024ULL) // 512 MiB cap
-#define YTM_MAX_CHUNK_READ_BYTES  (4u * YTM_CHUNK_SIZE)        // 2 MiB hard cap per chunk fetch
-#define YTM_MAX_CACHED_CHUNKS     (32u)                        // ~16 MiB bounded RAM cache
-#define YTM_PREFETCH_AHEAD_CHUNKS (6u)                         // ~3 MiB sliding prefetch window ahead of reader
+#define YTM_MAX_CHUNK_READ_BYTES  (4u * YTM_CHUNK_SIZE)        // 4 MiB hard cap per chunk fetch
+#define YTM_MAX_CACHED_CHUNKS     (32u)                        // ~32 MiB bounded RAM cache
+#define YTM_PREFETCH_AHEAD_CHUNKS (4u)                         // ~4 MiB (~3.5 min) sliding prefetch window ahead of reader
 
 static inline size_t chunk_count_for_total(uint64_t total_len) {
     if (total_len == 0) return 0;
@@ -94,8 +94,8 @@ static inline void chunk_locate_offset(uint64_t pos, size_t *out_idx, size_t *ou
     }
 }
 
-// 524,288 stereo f32 samples = 262,144 frames (~5.46s at 48 kHz), power-of-2
-#define YTM_RING_CAP              (524288u)
+// 1,048,576 stereo f32 samples = 524,288 frames (~10.92s at 48 kHz), power-of-2
+#define YTM_RING_CAP              (1048576u)
 #define YTM_RING_MASK             (YTM_RING_CAP - 1u)
 
 #define YTM_MAX_ACTIVE_HTTP_REQS  8
@@ -468,10 +468,14 @@ static void track_cancel_set(TrackCancel *tc) {
 // Chunked HTTP/2 Bounded-RAM-Cached Stream Source (H2, H3, M1, M2)
 // ============================================================================
 
+static void audio_set_buffered_ratio(float ratio);
+
 typedef struct ChunkedStream {
     volatile LONG ref_count;
     char *url;
     char *ua;
+    int is_local_file;
+    HANDLE local_file;
     uint64_t total_len;
     size_t num_chunks;
     uint8_t **chunks;
@@ -487,6 +491,28 @@ typedef struct ChunkedStream {
     volatile LONG local_cancel;
 } ChunkedStream;
 
+static void chunked_stream_update_buffered_ratio_locked(const ChunkedStream *cs) {
+    if (!cs || cs->total_len == 0 || cs->num_chunks == 0) return;
+    if (cs->is_local_file) {
+        audio_set_buffered_ratio(1.0f);
+        return;
+    }
+    size_t idx = cs->last_read_chunk;
+    if (idx >= cs->num_chunks) idx = cs->num_chunks - 1u;
+    uint64_t contiguous_end = 0;
+    for (size_t i = idx; i < cs->num_chunks; i++) {
+        if (cs->chunks[i] == NULL) break;
+        uint64_t s = 0, e = 0;
+        if (chunk_byte_range(i, cs->total_len, &s, &e)) {
+            contiguous_end = e + 1ULL;
+        }
+    }
+    float ratio = (contiguous_end >= cs->total_len)
+        ? 1.0f
+        : clamp_f32((float)((double)contiguous_end / (double)cs->total_len), 0.0f, 1.0f);
+    audio_set_buffered_ratio(ratio);
+}
+
 static ChunkedStream *chunked_stream_addref(ChunkedStream *cs) {
     if (cs) InterlockedIncrement(&cs->ref_count);
     return cs;
@@ -495,6 +521,10 @@ static ChunkedStream *chunked_stream_addref(ChunkedStream *cs) {
 static void chunked_stream_release(ChunkedStream *cs) {
     if (!cs) return;
     if (InterlockedDecrement(&cs->ref_count) == 0) {
+        if (cs->local_file && cs->local_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(cs->local_file);
+            cs->local_file = INVALID_HANDLE_VALUE;
+        }
         if (cs->chunks) {
             for (size_t i = 0; i < cs->num_chunks; i++) {
                 free(cs->chunks[i]);
@@ -981,6 +1011,7 @@ static DWORD WINAPI song_prefetch_thread(LPVOID param) {
                 cs->chunks[next_idx] = data;
                 cs->chunk_lens[next_idx] = len;
                 cs->cached_chunks++;
+                chunked_stream_update_buffered_ratio_locked(cs);
             } else {
                 free(data);
             }
@@ -1001,6 +1032,121 @@ static DWORD WINAPI song_prefetch_thread(LPVOID param) {
     return 0;
 }
 
+static int local_file_read_chunk(HANDLE hFile, uint64_t start, size_t want_len, uint8_t **out_data, size_t *out_len) {
+    if (!hFile || hFile == INVALID_HANDLE_VALUE || want_len == 0) return 0;
+    uint8_t *buf = (uint8_t *)malloc(want_len);
+    if (!buf) return 0;
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)start;
+    if (!SetFilePointerEx(hFile, li, NULL, FILE_BEGIN)) {
+        free(buf);
+        return 0;
+    }
+    size_t total = 0;
+    while (total < want_len) {
+        DWORD to_read = (want_len - total > 0x40000000u) ? 0x40000000u : (DWORD)(want_len - total);
+        DWORD got = 0;
+        if (!ReadFile(hFile, buf + total, to_read, &got, NULL)) {
+            free(buf);
+            return 0;
+        }
+        if (got == 0) break;
+        total += (size_t)got;
+    }
+    *out_data = buf;
+    *out_len = total;
+    return total > 0 ? 1 : 0;
+}
+
+static ChunkedStream *chunked_stream_open_local_file(
+    const char *path,
+    TrackCancel *cancel_ref,
+    char *err_buf,
+    size_t err_sz
+) {
+    int wlen = 0;
+    wchar_t *wpath = audio_utf8_to_wide(path, &wlen);
+    if (!wpath || wlen == 0) {
+        free(wpath);
+        snprintf(err_buf, err_sz, "Invalid local audio path");
+        return NULL;
+    }
+    HANDLE hFile = CreateFileW(
+        wpath,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        NULL
+    );
+    free(wpath);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        snprintf(err_buf, err_sz, "Unable to open offline audio file (%lu)", GetLastError());
+        return NULL;
+    }
+
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(hFile, &fsz) || fsz.QuadPart <= 0 || (uint64_t)fsz.QuadPart > YTM_MAX_STREAM_BYTES) {
+        CloseHandle(hFile);
+        snprintf(err_buf, err_sz, "Invalid offline audio file size");
+        return NULL;
+    }
+
+    uint64_t total_len = (uint64_t)fsz.QuadPart;
+    uint64_t s0 = 0, e0 = 0;
+    if (!chunk_byte_range(0, total_len, &s0, &e0)) {
+        CloseHandle(hFile);
+        snprintf(err_buf, err_sz, "Empty offline audio file");
+        return NULL;
+    }
+
+    uint8_t *first_bytes = NULL;
+    size_t first_len = 0;
+    if (!local_file_read_chunk(hFile, s0, (size_t)(e0 - s0 + 1ULL), &first_bytes, &first_len)) {
+        CloseHandle(hFile);
+        snprintf(err_buf, err_sz, "Failed reading offline audio header");
+        return NULL;
+    }
+
+    size_t num_chunks = chunk_count_for_total(total_len);
+    ChunkedStream *cs = (ChunkedStream *)calloc(1, sizeof(ChunkedStream));
+    if (!cs) {
+        free(first_bytes);
+        CloseHandle(hFile);
+        snprintf(err_buf, err_sz, "Out of memory");
+        return NULL;
+    }
+    cs->ref_count = 1;
+    cs->url = _strdup(path);
+    cs->ua = _strdup("");
+    cs->is_local_file = 1;
+    cs->local_file = hFile;
+    cs->total_len = total_len;
+    cs->num_chunks = num_chunks;
+    cs->chunks = (uint8_t **)calloc(num_chunks, sizeof(uint8_t *));
+    cs->chunk_lens = (size_t *)calloc(num_chunks, sizeof(size_t));
+    cs->in_flight = (uint8_t *)calloc(num_chunks, sizeof(uint8_t));
+    InitializeSRWLock(&cs->lock);
+    InitializeConditionVariable(&cs->cv);
+    cs->cancel_ref = track_cancel_addref(cancel_ref);
+    cs->local_cancel = 0;
+
+    if (!cs->url || !cs->ua || !cs->chunks || !cs->chunk_lens || !cs->in_flight) {
+        free(first_bytes);
+        chunked_stream_release(cs);
+        snprintf(err_buf, err_sz, "Out of memory");
+        return NULL;
+    }
+
+    cs->chunks[0] = first_bytes;
+    cs->chunk_lens[0] = first_len;
+    cs->cached_chunks = 1;
+    cs->last_read_chunk = 0;
+    audio_set_buffered_ratio(1.0f);
+    return cs;
+}
+
 static ChunkedStream *chunked_stream_open(
     const char *url,
     const char *ua,
@@ -1009,6 +1155,9 @@ static ChunkedStream *chunked_stream_open(
     char *err_buf,
     size_t err_sz
 ) {
+    if (url && _strnicmp(url, "https://", 8) != 0 && _strnicmp(url, "http://", 7) != 0) {
+        return chunked_stream_open_local_file(url, cancel_ref, err_buf, err_sz);
+    }
     if (known_len > YTM_MAX_STREAM_BYTES) {
         snprintf(err_buf, err_sz, "Audio stream exceeds 512 MiB limit");
         return NULL;
@@ -1102,14 +1251,20 @@ static ChunkedStream *chunked_stream_open(
     cs->chunk_lens[0] = first_len;
     cs->cached_chunks = 1;
     cs->last_read_chunk = 0;
+    cs->local_file = INVALID_HANDLE_VALUE;
+    chunked_stream_update_buffered_ratio_locked(cs);
 
     if (num_chunks > 1) {
-        chunked_stream_addref(cs);
-        HANDLE th = CreateThread(NULL, 0, song_prefetch_thread, cs, 0, NULL);
-        if (th) {
-            CloseHandle(th);
-        } else {
-            chunked_stream_release(cs);
+        // Spawn 2 parallel HTTP/2 prefetch workers so chunk 1 + chunk 2 buffer concurrently
+        int workers = (num_chunks > 2) ? 2 : 1;
+        for (int w = 0; w < workers; w++) {
+            chunked_stream_addref(cs);
+            HANDLE th = CreateThread(NULL, 0, song_prefetch_thread, cs, 0, NULL);
+            if (th) {
+                CloseHandle(th);
+            } else {
+                chunked_stream_release(cs);
+            }
         }
     }
 
@@ -1123,6 +1278,34 @@ static HRESULT chunked_stream_ensure_chunk(ChunkedStream *cs, size_t chunk_idx) 
 
     AcquireSRWLockExclusive(&cs->lock);
     cs->last_read_chunk = chunk_idx;
+    if (cs->is_local_file) {
+        if (cs->chunks[chunk_idx] != NULL) {
+            ReleaseSRWLockExclusive(&cs->lock);
+            return S_OK;
+        }
+        uint64_t s = 0, e = 0;
+        if (!chunk_byte_range(chunk_idx, cs->total_len, &s, &e)) {
+            ReleaseSRWLockExclusive(&cs->lock);
+            return S_OK;
+        }
+        uint8_t *data = NULL;
+        size_t len = 0;
+        int ok = local_file_read_chunk(cs->local_file, s, (size_t)(e - s + 1ULL), &data, &len);
+        if (ok) {
+            chunked_stream_evict_if_needed_locked(cs, chunk_idx);
+            cs->chunks[chunk_idx] = data;
+            cs->chunk_lens[chunk_idx] = len;
+            cs->cached_chunks++;
+            ReleaseSRWLockExclusive(&cs->lock);
+            return S_OK;
+        }
+        free(data);
+        cs->has_failed = 1;
+        snprintf(cs->failed_err, sizeof(cs->failed_err), "Offline file read error");
+        ReleaseSRWLockExclusive(&cs->lock);
+        return E_FAIL;
+    }
+    chunked_stream_update_buffered_ratio_locked(cs);
     WakeAllConditionVariable(&cs->cv);
     for (;;) {
         if (chunked_stream_is_cancelled(cs)) {
@@ -1155,6 +1338,7 @@ static HRESULT chunked_stream_ensure_chunk(ChunkedStream *cs, size_t chunk_idx) 
                     cs->chunks[chunk_idx] = data;
                     cs->chunk_lens[chunk_idx] = len;
                     cs->cached_chunks++;
+                    chunked_stream_update_buffered_ratio_locked(cs);
                 } else {
                     free(data);
                 }
@@ -4019,9 +4203,12 @@ typedef struct AudioEngineState {
     int32_t playing;
     int32_t buffering;
     int32_t flush_ring;
+    int32_t fade_enabled;
+    int32_t track_eof_reached;
     uint32_t volume_bits;
     int32_t muted;
     uint32_t peak_bits;
+    uint32_t buffered_ratio_bits;
     uint64_t position_ms;
     uint64_t duration_ms;
     uint64_t track_generation;
@@ -4104,6 +4291,10 @@ static inline void audio_set_buffering(int32_t val) {
     if (prev != v) {
         ytm_os_wake_ui();
     }
+}
+
+static void audio_set_buffered_ratio(float ratio) {
+    __atomic_store_n(&g_audio.buffered_ratio_bits, f32_to_bits(clamp_f32(ratio, 0.0f, 1.0f)), __ATOMIC_RELAXED);
 }
 
 static inline void audio_signal_render_wake(void) {
@@ -4234,7 +4425,9 @@ static void render_frames_f32(
     float target_gain = playing ? audio_effective_gain() : 0.0f;
 
     uint32_t ch = out_channels > 0 ? out_channels : 1;
-    const float slew = 0.0045f;
+    // NO audible fade-in/out by default (0.25f = sub-ms crisp snap); optional ~200ms fade if user enables it
+    int fade_on = __atomic_load_n(&g_audio.fade_enabled, __ATOMIC_RELAXED) != 0;
+    const float slew = fade_on ? 0.00022f : 0.25f;
 
     if (!playing && *current_gain < 0.0002f) {
         if (out && frames > 0) {
@@ -4249,6 +4442,7 @@ static void render_frames_f32(
     uint64_t r = __atomic_load_n(&g_audio.ring.read_pos, __ATOMIC_RELAXED);
     float local_peak = 0.0f;
     uint64_t consumed_frames = 0;
+    int triggered_underrun = 0;
 
     for (size_t f = 0; f < frames; f++) {
         *current_gain += (target_gain - *current_gain) * slew;
@@ -4263,6 +4457,16 @@ static void render_frames_f32(
                 consumed_frames += 1;
                 l = sl * (*current_gain);
                 r_s = sr * (*current_gain);
+            } else if (playing && !triggered_underrun &&
+                       __atomic_load_n(&g_audio.track_eof_reached, __ATOMIC_ACQUIRE) == 0) {
+                // Mid-track underrun: enter clean rebuffer hysteresis instead of choppy 20ms stuttering!
+                triggered_underrun = 1;
+                playing = 0;
+                target_gain = 0.0f;
+                audio_set_buffering(1);
+                if (g_audio.ring_space_ev) {
+                    SetEvent(g_audio.ring_space_ev);
+                }
             }
         }
 
@@ -4404,7 +4608,7 @@ static int run_wasapi_render_loop(float *current_gain, float *env_peak, int *sig
 
     hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     int use_event = 1;
-    REFERENCE_TIME dur = 400000; // 40ms low-latency shared buffer
+    REFERENCE_TIME dur = 1000000; // 100ms shared-mode WASAPI buffer (immune to GPU/scheduler jitter)
     hr = IAudioClient_Initialize(
         pClient,
         AUDCLNT_SHAREMODE_SHARED,
@@ -4950,6 +5154,7 @@ static int resampler_process_pcm(
 }
 
 static void flush_ring_and_wait(const TrackCancel *cancel_ref) {
+    __atomic_store_n(&g_audio.track_eof_reached, 0, __ATOMIC_SEQ_CST);
     // Fast 0ms clear when render thread is already paused/stopped!
     AcquireSRWLockExclusive(&g_audio.ring_reset_lock);
     if (__atomic_load_n(&g_audio.render_paused, __ATOMIC_ACQUIRE) != 0) {
@@ -5054,7 +5259,11 @@ static AudioCmd *decode_track_webm_opus(
         uint32_t kbps = bitrate / 1000u;
         uint32_t rate = dec->dec_rate ? dec->dec_rate : (dm->sample_rate ? dm->sample_rate : 48000u);
         char label[128];
-        snprintf(label, sizeof(label), "OPUS \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %ukHz", kbps, rate / 1000u);
+        if (cs->is_local_file) {
+            snprintf(label, sizeof(label), "OFFLINE \xE2\x80\xA2 OPUS \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %ukHz", kbps, rate / 1000u);
+        } else {
+            snprintf(label, sizeof(label), "OPUS \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %ukHz", kbps, rate / 1000u);
+        }
         audio_set_codec_label(label);
     }
 
@@ -5062,7 +5271,10 @@ static AudioCmd *decode_track_webm_opus(
     __atomic_store_n(&g_audio.played_frames_at_output, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
 
-    size_t prebuffer_samples = ((size_t)out_sr * 2u) / 25u; // 40ms prebuffer
+    size_t prebuffer_samples = cs->is_local_file
+        ? (((size_t)out_sr * 2u) / 25u)     // 40ms instant local start
+        : (((size_t)out_sr * 2u) / 4u);     // 250ms network prebuffer
+    size_t rebuffer_samples = ((size_t)out_sr * 2u * 5u) / 4u; // 1.25s mid-track rebuffer hysteresis
     int started_output = 0;
     int need_anchor_ts = 0;
     uint64_t discard_until_ms = 0;
@@ -5204,8 +5416,14 @@ static AudioCmd *decode_track_webm_opus(
 
                         size_t pushed = ring_push(&g_audio.ring, to_push + written, to_push_len - written);
                         written += pushed;
-                        if (!started_output && ring_occupied(&g_audio.ring) >= prebuffer_samples) {
+                        size_t occ = ring_occupied(&g_audio.ring);
+                        if (!started_output && occ >= prebuffer_samples) {
                             started_output = 1;
+                            audio_set_buffering(0);
+                            audio_signal_render_wake();
+                        } else if (started_output &&
+                                   __atomic_load_n(&g_audio.buffering, __ATOMIC_ACQUIRE) != 0 &&
+                                   occ >= rebuffer_samples) {
                             audio_set_buffering(0);
                             audio_signal_render_wake();
                         }
@@ -5231,10 +5449,9 @@ static AudioCmd *decode_track_webm_opus(
         }
 
         if (is_eof) {
-            if (!started_output) {
-                audio_set_buffering(0);
-                audio_signal_render_wake();
-            }
+            __atomic_store_n(&g_audio.track_eof_reached, 1, __ATOMIC_SEQ_CST);
+            audio_set_buffering(0);
+            audio_signal_render_wake();
             int did_seek = 0;
             while (ring_occupied(&g_audio.ring) > 256) {
                 AudioCmd *c2 = cmd_queue_try_pop();
@@ -5366,7 +5583,11 @@ static AudioCmd *decode_track_fmp4_aac(
         uint32_t kbps = bitrate / 1000u;
         uint32_t rate = dec.dec_rate ? dec.dec_rate : dm->sample_rate;
         char label[128];
-        snprintf(label, sizeof(label), "AAC \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %.1fkHz", kbps, (double)rate / 1000.0);
+        if (cs->is_local_file) {
+            snprintf(label, sizeof(label), "OFFLINE \xE2\x80\xA2 AAC \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %.1fkHz", kbps, (double)rate / 1000.0);
+        } else {
+            snprintf(label, sizeof(label), "AAC \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %.1fkHz", kbps, (double)rate / 1000.0);
+        }
         audio_set_codec_label(label);
     }
 
@@ -5374,7 +5595,10 @@ static AudioCmd *decode_track_fmp4_aac(
     __atomic_store_n(&g_audio.played_frames_at_output, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
 
-    size_t prebuffer_samples = ((size_t)out_sr * 2u) / 25u;
+    size_t prebuffer_samples = cs->is_local_file
+        ? (((size_t)out_sr * 2u) / 25u)
+        : (((size_t)out_sr * 2u) / 4u);
+    size_t rebuffer_samples = ((size_t)out_sr * 2u * 5u) / 4u;
     int started_output = 0;
 
     ResamplerState rs;
@@ -5498,8 +5722,14 @@ static AudioCmd *decode_track_fmp4_aac(
 
                         size_t pushed = ring_push(&g_audio.ring, to_push + written, to_push_len - written);
                         written += pushed;
-                        if (!started_output && ring_occupied(&g_audio.ring) >= prebuffer_samples) {
+                        size_t occ = ring_occupied(&g_audio.ring);
+                        if (!started_output && occ >= prebuffer_samples) {
                             started_output = 1;
+                            audio_set_buffering(0);
+                            audio_signal_render_wake();
+                        } else if (started_output &&
+                                   __atomic_load_n(&g_audio.buffering, __ATOMIC_ACQUIRE) != 0 &&
+                                   occ >= rebuffer_samples) {
                             audio_set_buffering(0);
                             audio_signal_render_wake();
                         }
@@ -5525,10 +5755,9 @@ static AudioCmd *decode_track_fmp4_aac(
         }
 
         if (is_eof) {
-            if (!started_output) {
-                audio_set_buffering(0);
-                audio_signal_render_wake();
-            }
+            __atomic_store_n(&g_audio.track_eof_reached, 1, __ATOMIC_SEQ_CST);
+            audio_set_buffering(0);
+            audio_signal_render_wake();
             int did_seek = 0;
             while (ring_occupied(&g_audio.ring) > 256) {
                 AudioCmd *c2 = cmd_queue_try_pop();
@@ -5857,9 +6086,9 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
         char label[128];
         int is_webm = (load_cmd->codec_hint && _stricmp(load_cmd->codec_hint, "webm") == 0);
         if (is_webm) {
-            snprintf(label, sizeof(label), "OPUS \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %ukHz", kbps, src_rate / 1000u);
+            snprintf(label, sizeof(label), "%sOPUS \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %ukHz", cs->is_local_file ? "OFFLINE \xE2\x80\xA2 " : "", kbps, src_rate / 1000u);
         } else {
-            snprintf(label, sizeof(label), "AAC \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %.1fkHz", kbps, (double)src_rate / 1000.0);
+            snprintf(label, sizeof(label), "%sAAC \xE2\x80\xA2 %u kbps \xE2\x80\xA2 %.1fkHz", cs->is_local_file ? "OFFLINE \xE2\x80\xA2 " : "", kbps, (double)src_rate / 1000.0);
         }
         audio_set_codec_label(label);
     }
@@ -5868,7 +6097,10 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
     __atomic_store_n(&g_audio.played_frames_at_output, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
 
-    size_t prebuffer_samples = ((size_t)out_sr * 2u) / 25u;
+    size_t prebuffer_samples = cs->is_local_file
+        ? (((size_t)out_sr * 2u) / 25u)
+        : (((size_t)out_sr * 2u) / 4u);
+    size_t rebuffer_samples = ((size_t)out_sr * 2u * 5u) / 4u;
     int started_output = 0;
     int need_anchor_ts = 0;
 
@@ -5935,10 +6167,9 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
 
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             if (pSample) IMFSample_Release(pSample);
-            if (!started_output) {
-                audio_set_buffering(0);
-                audio_signal_render_wake();
-            }
+            __atomic_store_n(&g_audio.track_eof_reached, 1, __ATOMIC_SEQ_CST);
+            audio_set_buffering(0);
+            audio_signal_render_wake();
             int did_seek = 0;
             while (ring_occupied(&g_audio.ring) > 256) {
                 AudioCmd *c2 = cmd_queue_try_pop();
@@ -6051,8 +6282,14 @@ static AudioCmd *decode_track(AudioCmd *load_cmd, TrackCancel *cancel_ref) {
 
             size_t pushed = ring_push(&g_audio.ring, to_push + written, to_push_len - written);
             written += pushed;
-            if (!started_output && ring_occupied(&g_audio.ring) >= prebuffer_samples) {
+            size_t occ = ring_occupied(&g_audio.ring);
+            if (!started_output && occ >= prebuffer_samples) {
                 started_output = 1;
+                audio_set_buffering(0);
+                audio_signal_render_wake();
+            } else if (started_output &&
+                       __atomic_load_n(&g_audio.buffering, __ATOMIC_ACQUIRE) != 0 &&
+                       occ >= rebuffer_samples) {
                 audio_set_buffering(0);
                 audio_signal_render_wake();
             }
@@ -6185,9 +6422,12 @@ int32_t ytm_audio_init(void) {
     __atomic_store_n(&g_audio.playing, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.buffering, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.flush_ring, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.fade_enabled, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.track_eof_reached, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.volume_bits, f32_to_bits(0.85f), __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.muted, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.peak_bits, f32_to_bits(0.0f), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_audio.buffered_ratio_bits, f32_to_bits(0.0f), __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.duration_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.track_generation, 0, __ATOMIC_SEQ_CST);
@@ -6384,6 +6624,8 @@ uint64_t ytm_audio_load(
     ReleaseSRWLockExclusive(&g_audio.cancel_lock);
 
     audio_set_error(NULL);
+    audio_set_buffered_ratio(0.0f);
+    __atomic_store_n(&g_audio.track_eof_reached, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.position_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_audio.played_frames_at_output, 0, __ATOMIC_SEQ_CST);
     uint64_t dur_ms = (duration_secs > 0.0) ? (uint64_t)(duration_secs * 1000.0) : 0;
@@ -6449,6 +6691,166 @@ void ytm_audio_set_volume(float vol) {
 
 void ytm_audio_set_muted(int32_t muted) {
     __atomic_store_n(&g_audio.muted, muted ? 1 : 0, __ATOMIC_RELAXED);
+}
+
+void ytm_audio_set_fade(int32_t enabled) {
+    __atomic_store_n(&g_audio.fade_enabled, enabled ? 1 : 0, __ATOMIC_RELAXED);
+}
+
+int32_t ytm_audio_download_file(
+    const uint8_t *url, size_t url_len,
+    const uint8_t *ua, size_t ua_len,
+    const uint8_t *dest_path, size_t dest_len,
+    uint64_t expected_len
+) {
+    if (!url || url_len == 0 || !dest_path || dest_len == 0) return 0;
+    if (slice_has_crlf_or_nul(url, url_len) ||
+        slice_has_crlf_or_nul(ua, ua_len) ||
+        slice_has_crlf_or_nul(dest_path, dest_len)) {
+        return 0;
+    }
+    const uint64_t MAX_DL_BYTES = 256ULL * 1024ULL * 1024ULL;
+    if (expected_len > MAX_DL_BYTES) return 0;
+
+    char *url_c = dup_slice_cstr(url, url_len);
+    char *ua_c = dup_slice_cstr(ua, ua_len);
+    char *dest_c = dup_slice_cstr(dest_path, dest_len);
+    if (!url_c || !ua_c || !dest_c) {
+        free(url_c);
+        free(ua_c);
+        free(dest_c);
+        return 0;
+    }
+
+    int dw_len = 0;
+    wchar_t *wdest = audio_utf8_to_wide(dest_c, &dw_len);
+    if (!wdest || dw_len == 0) {
+        free(wdest);
+        free(url_c);
+        free(ua_c);
+        free(dest_c);
+        return 0;
+    }
+    wchar_t *wpart = (wchar_t *)malloc(((size_t)dw_len + 6) * sizeof(wchar_t));
+    if (!wpart) {
+        free(wdest);
+        free(url_c);
+        free(ua_c);
+        free(dest_c);
+        return 0;
+    }
+    memcpy(wpart, wdest, (size_t)dw_len * sizeof(wchar_t));
+    wcscpy(wpart + dw_len, L".part");
+
+    HANDLE hOut = CreateFileW(
+        wpart,
+        GENERIC_WRITE,
+        0,
+        NULL,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (hOut == INVALID_HANDLE_VALUE) {
+        free(wpart);
+        free(wdest);
+        free(url_c);
+        free(ua_c);
+        free(dest_c);
+        return 0;
+    }
+
+    int ok_all = 1;
+    uint64_t total_len = expected_len;
+    uint64_t offset = 0;
+    char err_buf[256] = {0};
+
+    // If expected_len is unknown, probe chunk 0 with HTTP Range header to discover total length
+    if (total_len == 0) {
+        uint8_t *data = NULL;
+        size_t got = 0;
+        uint64_t discovered = 0;
+        char range_hdr[64];
+        snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=0-%u", (unsigned)(YTM_CHUNK_SIZE - 1u));
+        int fetched = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (audio_http_fetch_once(url_c, ua_c, range_hdr, YTM_CHUNK_SIZE, NULL, &data, &got, &discovered, err_buf, sizeof(err_buf))) {
+                fetched = 1;
+                break;
+            }
+            if (attempt < 2) Sleep((DWORD)(150 * (attempt + 1)));
+        }
+        if (!fetched || got == 0) {
+            free(data);
+            ok_all = 0;
+        } else {
+            DWORD written = 0;
+            if (!WriteFile(hOut, data, (DWORD)got, &written, NULL) || written != (DWORD)got) {
+                ok_all = 0;
+            }
+            free(data);
+            offset = (uint64_t)got;
+            total_len = (discovered > 0) ? discovered : offset;
+            if (total_len > MAX_DL_BYTES) ok_all = 0;
+        }
+    }
+
+    while (ok_all && offset < total_len) {
+        uint64_t end = offset + (uint64_t)YTM_CHUNK_SIZE - 1ULL;
+        if (end >= total_len) end = total_len - 1ULL;
+        size_t want = (size_t)(end - offset + 1ULL);
+
+        char *ranged = append_range_query(url_c, offset, end);
+        if (!ranged) {
+            ok_all = 0;
+            break;
+        }
+
+        uint8_t *data = NULL;
+        size_t got = 0;
+        int fetched = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (audio_http_fetch_once(ranged, ua_c, NULL, want, NULL, &data, &got, NULL, err_buf, sizeof(err_buf))) {
+                fetched = 1;
+                break;
+            }
+            if (attempt < 2) Sleep((DWORD)(150 * (attempt + 1)));
+        }
+        free(ranged);
+
+        if (!fetched || got == 0) {
+            free(data);
+            ok_all = 0;
+            break;
+        }
+
+        DWORD written = 0;
+        if (!WriteFile(hOut, data, (DWORD)got, &written, NULL) || written != (DWORD)got) {
+            free(data);
+            ok_all = 0;
+            break;
+        }
+        free(data);
+        offset += (uint64_t)got;
+    }
+
+    CloseHandle(hOut);
+    if (ok_all && offset > 0) {
+        if (!MoveFileExW(wpart, wdest, MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(wpart);
+            ok_all = 0;
+        }
+    } else {
+        DeleteFileW(wpart);
+        ok_all = 0;
+    }
+
+    free(wpart);
+    free(wdest);
+    free(url_c);
+    free(ua_c);
+    free(dest_c);
+    return ok_all ? 1 : 0;
 }
 
 int32_t ytm_audio_is_playing(void) {
@@ -6522,6 +6924,9 @@ void ytm_audio_get_fast_state(uint64_t *out_u64, size_t u64_len, float *out_f32,
     }
     if (out_f32 && f32_len >= 1) {
         out_f32[0] = bits_to_f32(__atomic_load_n(&g_audio.peak_bits, __ATOMIC_RELAXED));
+    }
+    if (out_f32 && f32_len >= 2) {
+        out_f32[1] = bits_to_f32(__atomic_load_n(&g_audio.buffered_ratio_bits, __ATOMIC_RELAXED));
     }
 }
 

@@ -44,6 +44,12 @@ pub enum Msg {
     SubmitCookies
     SignOut
     ToggleMinimizeToTray
+    ToggleAudioFade
+    DownloadCurrentCollection
+    CancelActiveDownload
+    DeleteDownloadedPlaylist { playlist_id: str }
+    OpenDownloadedPlaylist { playlist_id: str }
+    PlayDownloadedPlaylist { playlist_id: str }
     HideToTray
     DismissBanner
     FocusSearch
@@ -91,11 +97,19 @@ pub struct AppState {
     pub position_secs: f64
     pub duration_secs: f64
     pub peak_level: f32
+    pub buffered_ratio: f32
     pub codec_label: str
     pub last_audio_error: str
     pub prefetched_video_id: Option<str>
     pub audio_u64_buf: Vec<u64>
     pub audio_f32_buf: Vec<f32>
+
+    pub downloads: ytm_core.DownloadsIndex
+    pub active_download_id: Option<str>
+    pub download_seq: u64
+    pub download_done: u64
+    pub download_total: u64
+    pub download_current_title: str
 
     pub lyrics_video_id: str
     pub lyrics_browse_id: Option<str>
@@ -119,6 +133,8 @@ pub struct AppState {
 
     pub last_smtc_playing: Option<bool>
     pub last_ui_pos_secs: f64
+    pub last_ui_sec: u64
+    pub last_ui_buf_bucket: u32
     pub last_window_visible: bool
     pub os_attached: bool
     pub window_restore_pending: bool
@@ -132,6 +148,7 @@ pub struct AppState {
 pub fn AppState.new(
     cfg: ytm_core.AppConfig,
     move session: Option<ytm_core.AuthSession>,
+    move downloads: ytm_core.DownloadsIndex,
     seed: u64,
 ) -> AppState {
     let rng: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
@@ -175,11 +192,19 @@ pub fn AppState.new(
         position_secs: 0.0,
         duration_secs: 0.0,
         peak_level: 0.0f32,
+        buffered_ratio: 0.0f32,
         codec_label: "",
         last_audio_error: "",
         prefetched_video_id: .None,
         audio_u64_buf: Vec.filled(6u64, 0u64),
-        audio_f32_buf: Vec.filled(1u64, 0.0f32),
+        audio_f32_buf: Vec.filled(2u64, 0.0f32),
+
+        downloads: move downloads,
+        active_download_id: .None,
+        download_seq: 0u64,
+        download_done: 0u64,
+        download_total: 0u64,
+        download_current_title: "",
 
         lyrics_video_id: "",
         lyrics_browse_id: .None,
@@ -203,6 +228,8 @@ pub fn AppState.new(
 
         last_smtc_playing: .None,
         last_ui_pos_secs: -1.0,
+        last_ui_sec: std.u64.MAX,
+        last_ui_buf_bucket: 999u32,
         last_window_visible: true,
         os_attached: false,
         window_restore_pending: false,
@@ -405,12 +432,76 @@ priv fn prefetch_queue_art(mut s: AppState, art_req: std.sync.Channel<ArtReq>) {
     }
 }
 
+pub fn AppState.is_playlist_downloaded(s: AppState, playlist_id: str) -> bool {
+    for i in 0u64..s.downloads.playlists.len() {
+        if s.downloads.playlists[i].id == playlist_id && !s.downloads.playlists[i].tracks.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AppState.downloaded_track_count(s: AppState, playlist_id: str) -> u64 {
+    for i in 0u64..s.downloads.playlists.len() {
+        if s.downloads.playlists[i].id == playlist_id {
+            return s.downloads.playlists[i].tracks.len()
+        }
+    }
+    0u64
+}
+
+pub fn AppState.is_track_downloaded(s: AppState, video_id: str) -> bool {
+    for p in 0u64..s.downloads.playlists.len() {
+        for t in 0u64..s.downloads.playlists[p].tracks.len() {
+            if s.downloads.playlists[p].tracks[t].video_id == video_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn downloaded_playlist_to_collection(pl: ytm_core.DownloadedPlaylist) -> ytm_core.CollectionDetail {
+    let tracks: Vec<ytm_core.Track> = Vec.with_capacity(pl.tracks.len())
+    for i in 0u64..pl.tracks.len() {
+        tracks.push(pl.tracks[i].to_track())
+    }
+    let count: u64 = tracks.len()
+    let sub: str = if !pl.subtitle.is_empty() {
+        pl.subtitle.clone()
+    } else {
+        "Downloaded • $count tracks"
+    }
+    ytm_core.CollectionDetail {
+        browse_id: pl.id.clone(),
+        title: pl.title.clone(),
+        subtitle: move sub,
+        description: .Some("Saved locally for offline playback."),
+        thumbnail_url: pl.thumbnail_url.clone(),
+        playlist_id: .Some(pl.id.clone()),
+        tracks: move tracks,
+        extra_shelves: [],
+    }
+}
+
+priv fn prefetch_downloads_art(mut s: AppState, art_req: std.sync.Channel<ArtReq>) {
+    ensure_avatar_art(mut s, art_req)
+    for i in 0u64..s.downloads.playlists.len() {
+        let tu: str = s.downloads.playlists[i].thumbnail_url
+        if !tu.is_empty() {
+            let u: str = ytm_core.upscale_ytm_thumbnail(tu, 180u32)
+            request_art(mut s, u, 180u32, art_req)
+        }
+    }
+}
+
 priv fn prefetch_active_page_art(mut s: AppState, art_req: std.sync.Channel<ArtReq>) {
     match s.page {
         .Home => prefetch_shelves_art(mut s, s.home_shelves.clone(), art_req),
         .Explore => prefetch_shelves_art(mut s, s.explore_shelves.clone(), art_req),
         .Library => prefetch_shelves_art(mut s, s.library_shelves.clone(), art_req),
         .Search => prefetch_shelves_art(mut s, s.search_shelves.clone(), art_req),
+        .Downloads => prefetch_downloads_art(mut s, art_req),
         .LikedSongs => {
             if s.liked_detail is .Some(col) {
                 prefetch_collection_art(mut s, col.clone(), art_req)
@@ -524,12 +615,17 @@ priv fn refresh_current_page(
     mut s: AppState,
     api_req: std.sync.Channel<WorkReq>,
     art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) {
+) needs { ytm_native.YtmSys, std.sys.Fs } {
     match s.page {
         .Home => start_load_home(mut s, api_req),
         .Explore => start_load_explore(mut s, api_req),
         .Library => start_load_library(mut s, api_req),
         .LikedSongs => start_load_liked(mut s, api_req),
+        .Downloads => {
+            s.downloads = ytm_client.load_downloads_index()
+            s.loading_page = false
+            s.main_rev += 1u64
+        }
         .Search => {
             if !s.search_query.is_empty() {
                 let q: str = s.search_query.clone()
@@ -799,7 +895,7 @@ priv fn handle_work_resp(
     api_req: std.sync.Channel<WorkReq>,
     art_req: std.sync.Channel<ArtReq>,
     art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> bool needs { ytm_native.YtmSys } {
+) -> bool needs { ytm_native.YtmSys, std.sys.Fs } {
     match move resp {
         .AudioInitialized => {
             // Re-apply current volume/mute in case the user adjusted them before audio_init finished
@@ -1102,6 +1198,35 @@ priv fn handle_work_resp(
             s.art.clear_pending(url, gen)
             false
         }
+        .DownloadProgress { playlist_id, done, total, current_title, index } => {
+            s.downloads = move index
+            s.active_download_id = .Some(move playlist_id)
+            s.download_done = done
+            s.download_total = total
+            s.download_current_title = move current_title
+            s.main_rev += 1u64
+            true
+        }
+        .DownloadFinished { playlist_id, index, saved, failed, cancelled } => {
+            s.downloads = move index
+            let matches_active: bool = if s.active_download_id is .Some(aid) { aid == playlist_id } else { false }
+            if matches_active {
+                s.active_download_id = .None
+                s.download_done = 0u64
+                s.download_total = 0u64
+                s.download_current_title = ""
+            }
+            if cancelled {
+                s.status_banner = .Some("Download cancelled ($saved tracks saved offline).")
+            } else if failed > 0u64 {
+                s.status_banner = .Some("Downloaded $saved tracks ($failed failed).")
+            } else {
+                s.status_banner = .Some("Downloaded $saved tracks for offline playback.")
+            }
+            s.sidebar_rev += 1u64
+            s.main_rev += 1u64
+            true
+        }
     }
 }
 
@@ -1297,7 +1422,7 @@ pub fn AppState.poll_background(
     let prev_buffering: bool = s.is_buffering
     ytm_native.audio_fast_state(
         mut s.audio_u64_buf.items.slice_mut(0u64, 6u64),
-        mut s.audio_f32_buf.items.slice_mut(0u64, 1u64),
+        mut s.audio_f32_buf.items.slice_mut(0u64, 2u64),
     )
     let flags: u64 = s.audio_u64_buf[0u64]
     let playing_now: bool = (flags & 1u64) != 0u64
@@ -1312,6 +1437,8 @@ pub fn AppState.poll_background(
     } else {
         0.0f32
     }
+    let buf_now: f32 = std.num.clamp<f32>(s.audio_f32_buf[1u64], 0.0f32, 1.0f32)
+    s.buffered_ratio = buf_now
 
     if meta_gen_now != s.last_audio_meta_gen {
         s.last_audio_meta_gen = meta_gen_now
@@ -1351,11 +1478,14 @@ pub fn AppState.poll_background(
     }
 
     let eff_dur: f64 = s.current_duration_secs()
-    if visible_now && s.is_playing && !s.seeking {
-        let diff: f64 = pos_secs - s.last_ui_pos_secs
-        let abs_diff: f64 = if diff < 0.0 { -diff } else { diff }
-        if abs_diff >= 0.25 {
+    if visible_now && (s.is_playing || s.is_buffering) && !s.seeking {
+        let sec_now: u64 = if pos_secs > 0.0 { pos_secs.to_u64() } else { 0u64 }
+        let buf_bucket: u32 = std.f32.round(s.buffered_ratio * 50.0f32).to_u32()
+        if sec_now != s.last_ui_sec || buf_bucket != s.last_ui_buf_bucket {
+            s.last_ui_sec = sec_now
+            s.last_ui_buf_bucket = buf_bucket
             s.last_ui_pos_secs = pos_secs
+            ui_dirty = true
         }
     }
 
@@ -1419,8 +1549,10 @@ pub fn AppState.handle(
     play_req: std.sync.Channel<PlayReq>,
     art_req: std.sync.Channel<ArtReq>,
     auth_req: std.sync.Channel<AuthReq>,
+    dl_req: std.sync.Channel<DownloadReq>,
     resp_ch: std.sync.Channel<WorkResp>,
     art_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    dl_gen: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { ytm_native.YtmSys, std.sys.Fs } {
     match move msg {
         .Tick => {
@@ -1459,6 +1591,10 @@ pub fn AppState.handle(
                 }
                 .Library => start_load_library(mut s, api_req),
                 .LikedSongs => start_load_liked(mut s, api_req),
+                .Downloads => {
+                    s.downloads = ytm_client.load_downloads_index()
+                    prefetch_downloads_art(mut s, art_req)
+                }
                 .Search => {
                     prefetch_shelves_art(mut s, s.search_shelves.clone(), art_req)
                 }
@@ -1714,6 +1850,7 @@ pub fn AppState.handle(
                     let _ = ytm_client.save_session(sess)
                     let _ = api_req.send(.SetSession { session: .Some(sess.clone()) })
                     let _ = play_req.send(.SetSession { session: .Some(sess.clone()) })
+                    let _ = dl_req.send(.SetSession { session: .Some(sess.clone()) })
                     s.session = .Some(move sess)
                     s.show_auth_modal = false
                     s.auth_error = .None
@@ -1734,6 +1871,7 @@ pub fn AppState.handle(
             ytm_client.clear_saved_session()
             let _ = api_req.send(.SetSession { session: .None })
             let _ = play_req.send(.SetSession { session: .None })
+            let _ = dl_req.send(.SetSession { session: .None })
             s.session = .None
             s.account_info = .None
             s.art.set_pinned_url(.None)
@@ -1749,6 +1887,93 @@ pub fn AppState.handle(
             s.sidebar_rev += 1u64
             ytm_native.os_set_minimize_to_tray(s.config.minimize_to_tray)
             save_config_now(mut s)
+        }
+        .ToggleAudioFade => {
+            s.config.audio_fade = !s.config.audio_fade
+            s.sidebar_rev += 1u64
+            ytm_native.audio_set_fade(s.config.audio_fade)
+            save_config_now(mut s)
+        }
+        .DownloadCurrentCollection => {
+            if active_collection_for_page(s) is .Some(col) && !col.tracks.is_empty() {
+                let pid: str = if !col.browse_id.is_empty() {
+                    col.browse_id.clone()
+                } else if col.playlist_id is .Some(p) && !p.is_empty() {
+                    p.clone()
+                } else {
+                    "VL_LIKED"
+                }
+                s.download_seq += 1u64
+                let seq: u64 = s.download_seq
+                store_art_gen(dl_gen, seq)
+                s.active_download_id = .Some(pid.clone())
+                s.download_done = 0u64
+                s.download_total = col.tracks.len()
+                s.download_current_title = col.tracks[0u64].title.clone()
+                s.status_banner = .Some("Downloading \"${col.title}\" (${col.tracks.len()} tracks)...")
+                s.main_rev += 1u64
+                let _ = dl_req.send(.DownloadPlaylist {
+                    dl_seq: seq,
+                    playlist_id: move pid,
+                    title: col.title.clone(),
+                    subtitle: col.subtitle.clone(),
+                    thumbnail_url: col.thumbnail_url.clone(),
+                    tracks: col.tracks.clone(),
+                })
+            }
+        }
+        .CancelActiveDownload => {
+            s.download_seq += 1u64
+            store_art_gen(dl_gen, s.download_seq)
+            s.active_download_id = .None
+            s.download_done = 0u64
+            s.download_total = 0u64
+            s.download_current_title = ""
+            s.status_banner = .Some("Cancelling playlist download...")
+            s.main_rev += 1u64
+        }
+        .DeleteDownloadedPlaylist { playlist_id } => {
+            // Cancel if this playlist is actively downloading
+            if s.active_download_id is .Some(aid) && aid == playlist_id {
+                s.download_seq += 1u64
+                store_art_gen(dl_gen, s.download_seq)
+                s.active_download_id = .None
+                s.download_done = 0u64
+                s.download_total = 0u64
+                s.download_current_title = ""
+            }
+            s.downloads = ytm_client.delete_downloaded_playlist(playlist_id)
+            s.status_banner = .Some("Removed downloaded playlist.")
+            s.sidebar_rev += 1u64
+            s.main_rev += 1u64
+        }
+        .OpenDownloadedPlaylist { playlist_id } => {
+            for i in 0u64..s.downloads.playlists.len() {
+                if s.downloads.playlists[i].id == playlist_id {
+                    let col: ytm_core.CollectionDetail = downloaded_playlist_to_collection(s.downloads.playlists[i].clone())
+                    bump_page_art_gen(mut s, art_gen)
+                    s.nav_history.push((s.page, s.active_collection_id.clone()))
+                    s.page = .Collection
+                    s.active_collection_id = playlist_id.clone()
+                    s.loading_page = false
+                    prefetch_collection_art(mut s, col.clone(), art_req)
+                    s.collection_detail = .Some(move col)
+                    s.sidebar_rev += 1u64
+                    s.main_rev += 1u64
+                    break
+                }
+            }
+        }
+        .PlayDownloadedPlaylist { playlist_id } => {
+            for i in 0u64..s.downloads.playlists.len() {
+                if s.downloads.playlists[i].id == playlist_id {
+                    let col: ytm_core.CollectionDetail = downloaded_playlist_to_collection(s.downloads.playlists[i].clone())
+                    if !col.tracks.is_empty() {
+                        play_track_list(mut s, move col.tracks, 0u64, api_req, play_req, art_req)
+                    }
+                    break
+                }
+            }
         }
         .HideToTray => {
             ytm_native.os_hide_window()

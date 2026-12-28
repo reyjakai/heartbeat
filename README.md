@@ -40,11 +40,11 @@ Heartbeat is organized as a 4-member Blood workspace (`workspace.blood`):
   - Hardware-SIMD Windows Imaging Component (`windowscodecs.dll`) RGBA decode & Fant downscaler
   - Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) encrypted session storage
   - Embedded QuickJS runtime (lazy-initialized on first ciphered playback) with memory, stack, and execution-time limits for YouTube `sig`/`n` deciphering
-  - Chunked HTTP/2 + zero-COM EBML/WebM demuxer feeding `MSOpusDecoder` MFT directly (lazy MF fallback for DASH fMP4 AAC) + auto-pausing WASAPI streaming engine with gapless prefetch & lock-free telemetry
-  - Single-instance mutex, multi-monitor window position/size & maximized/fullscreen (`F11`) persistence, event-driven `WM_APP + 1` UI wake, System Tray icon/menu, Global Hotkeys, and Windows System Media Transport Controls (SMTC)
+  - Chunked HTTP/2 (256 KiB fast start + 1 MiB chunks, 2× parallel prefetch, 100 ms WASAPI buffer, mid-track rebuffer hysteresis, zero fade by default) + zero-COM EBML/WebM demuxer feeding `MSOpusDecoder` MFT directly + offline local file streaming
+  - Single-instance mutex, embedded multi-resolution Windows icon, multi-monitor window position/size & maximized/fullscreen (`F11`) persistence, event-driven `WM_APP + 1` UI wake, System Tray icon/menu, Global Hotkeys, and Windows System Media Transport Controls (SMTC)
   - Ephemeral WebView2 Google Sign-In subprocess (`--auth-window`)
-- **`ytm/` (`ytm_client`)** — Pure Blood InnerTube API client (all 11 endpoints, 4-tier audio resolver, bounded 20-minute stream cache), DPAPI session storage (`%LOCALAPPDATA%\heartbeat\`, with automatic one-time import from previous `ytm-blood` / `ytm-rs` sessions), and SHA-1 disk-cached artwork fetcher.
-- **`app/` (`ytm_app`)** — Event-driven Native Direct3D 12 + DirectWrite UI (`Obsidian & Crimson` theme, `col_rev`/`row_rev` subtree memoization, zero-timer idle/tray loop, bounded GPU LRU texture cache, dedicated Play / Browse / 3× Parallel Art / Auth background workers, Queue & Lyrics drawer, interactive seek & volume controls).
+- **`ytm/` (`ytm_client`)** — Pure Blood InnerTube API client (all 11 endpoints, 4-tier audio resolver with `n`-throttle guard, bounded 20-minute stream cache), DPAPI session storage (`%LOCALAPPDATA%\heartbeat\`), offline playlist downloads (`%LOCALAPPDATA%\heartbeat\downloads\`), and SHA-1 disk-cached artwork fetcher.
+- **`app/` (`ytm_app`)** — Event-driven Native Direct3D 12 + DirectWrite UI (`Obsidian & Crimson` theme, `col_rev`/`row_rev` subtree memoization, dirty-checked 1 Hz playback / 0 Hz idle & minimized GPU loop, bounded GPU LRU texture cache, dedicated Play / Browse / 3× Parallel Art / Auth / Offline Download background workers, Queue & Lyrics drawer, buffered seek bar & interactive volume controls).
 
 ## Controls & Keyboard Shortcuts
 
@@ -78,9 +78,8 @@ blood lint core ytm app native
 # Run unit tests + live YouTube Music API & Opus/AAC decode tests
 blood test
 
-# Build optimized Windows GUI release executable
-blood build ytm_app.main --release --opt=3 --lto=thin -o heartbeat.exe
-editbin /NOLOGO /SUBSYSTEM:WINDOWS heartbeat.exe
+# Build optimized Windows GUI release executable (with embedded multi-resolution icon)
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 # Launch Heartbeat
 .\heartbeat.exe
